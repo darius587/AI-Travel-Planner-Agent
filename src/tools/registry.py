@@ -1,12 +1,19 @@
 import json
-from typing import Literal
+from datetime import date
+from decimal import Decimal
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator,
+)
 
+from models import CurrencyCode, Destination, Interests, MAX_TRIP_DAYS, TripDays
+from reliability import ExecutionDeadline
 from tools.places import search_places
 from tools.weather import get_weather
-from tools.cost import estimate_cost
+from tools.cost import MAX_AMOUNT, currency_precision, estimate_cost
 from tools.itinerary import optimize_itinerary
+from tools.provider import ProviderError
 
 
 # Argument validation models
@@ -20,14 +27,8 @@ class ToolArguments(BaseModel):
 
 
 class SearchPlacesArgs(ToolArguments):
-    city: str = Field(
-        min_length=2,
-        max_length=100,
-    )
-
-    interests: list[str] = Field(
-        max_length=10,
-    )
+    city: Destination
+    interests: Interests
 
     limit: int = Field(
         default=10,
@@ -37,10 +38,7 @@ class SearchPlacesArgs(ToolArguments):
 
 
 class GetWeatherArgs(ToolArguments):
-    city: str = Field(
-        min_length=2,
-        max_length=100,
-    )
+    city: Destination
 
     start_date: str = Field(
         pattern=r"^\d{4}-\d{2}-\d{2}$",
@@ -50,39 +48,43 @@ class GetWeatherArgs(ToolArguments):
         pattern=r"^\d{4}-\d{2}-\d{2}$",
     )
 
+    @model_validator(mode="after")
+    def check_dates(self):
+        start = date.fromisoformat(self.start_date)
+        end = date.fromisoformat(self.end_date)
+        if start < date.today() or not 1 <= (end - start).days + 1 <= MAX_TRIP_DAYS:
+            raise ValueError("Use current or future dates for a trip of 1-14 days.")
+        return self
+
 
 class EstimateCostArgs(ToolArguments):
-    days: int = Field(
-        ge=1,
-        le=14,
-    )
+    days: TripDays
 
     daily_budget: float = Field(
         gt=0,
-        le=1_000_000_000,
+        le=MAX_AMOUNT,
     )
 
     transport_cost: float = Field(
         ge=0,
-        le=1_000_000_000,
+        le=MAX_AMOUNT,
     )
 
-    currency: Literal[
-        "USD",
-        "EUR",
-        "KZT",
-        "GBP",
-        "TRY",
-        "RUB",
-        "AED",
-        "JPY",
-        "CNY",
-    ] = "USD"
+    currency: CurrencyCode = "USD"
+
+    @model_validator(mode="after")
+    def check_daily_budget(self):
+        if Decimal(str(self.daily_budget)) * 2 < currency_precision(self.currency):
+            raise ValueError("Daily budget is too small for the currency.")
+        return self
+
+
+PlaceId = Annotated[str, StringConstraints(max_length=500, pattern=r"\S")]
 
 
 class PlaceArgs(ToolArguments):
     name: str = Field(
-        min_length=1,
+        pattern=r"\S",
         max_length=500,
     )
 
@@ -121,30 +123,29 @@ class PlaceArgs(ToolArguments):
         max_length=500,
     )
 
-    place_id: str | None = Field(
-        default=None,
-        max_length=500,
-    )
+    place_id: PlaceId | None = None
 
 
-class OptimizeItineraryArgs(ToolArguments):
-    places: list[PlaceArgs] = Field(
-        max_length=20,
-    )
-
-    days: int = Field(
-        ge=1,
-        le=14,
-    )
-
+class ItineraryArgs(ToolArguments):
+    days: TripDays
     budget: float = Field(
         ge=0,
-        le=1_000_000_000,
+        le=MAX_AMOUNT,
     )
+    interests: Interests
 
-    interests: list[str] = Field(
-        max_length=10,
-    )
+
+class OptimizeItineraryArgs(ItineraryArgs):
+    places: list[PlaceArgs] = Field(max_length=20)
+    currency: CurrencyCode = "USD"
+
+
+class PlaceReference(ToolArguments):
+    place_id: PlaceId
+
+
+class SelectItineraryArgs(ItineraryArgs):
+    places: list[PlaceReference | PlaceArgs] = Field(min_length=1, max_length=20)
 
 
 # Registered tools
@@ -192,9 +193,10 @@ TOOL_REGISTRY = {
     "optimize_itinerary": {
         "function": optimize_itinerary,
         "schema": OptimizeItineraryArgs,
+        "selection_schema": SelectItineraryArgs,
         "description": (
             "Build a multi-day itinerary from real places "
-            "previously returned by search_places. "
+            "previously returned by search_places. Pass each original place ID. "
             "Use the activities allocation from estimate_cost "
             "as the budget argument, not the total trip budget. "
             "Uses geographic distance and user interests. "
@@ -219,7 +221,7 @@ def get_tool_definitions() -> list[dict]:
                 "name": name,
                 "description": tool["description"],
                 "parameters": (
-                    tool["schema"].model_json_schema()
+                    tool.get("selection_schema", tool["schema"]).model_json_schema()
                 ),
             },
         })
@@ -232,54 +234,58 @@ def get_tool_definitions() -> list[dict]:
 MAX_ARGUMENT_LENGTH = 50_000
 
 
-def execute_tool(
+def _unique_argument_fields(pairs: list[tuple[str, object]]) -> dict:
+    values = dict(pairs)
+    if len(values) != len(pairs):
+        raise ValueError("Tool arguments contain duplicate fields.")
+    return values
+
+
+def validate_tool_arguments(
     name: str,
     arguments: str | dict,
-) -> dict:
-    """Validate and execute an allowed tool."""
+    *,
+    for_agent: bool = False,
+) -> tuple[dict | None, dict | None]:
+    """Authorize the tool and validate its arguments before dispatch."""
 
     if not isinstance(name, str) or name not in TOOL_REGISTRY:
-        return {
+        return None, {
             "status": "error",
             "error_type": "unauthorized_tool",
             "message": "Tool is not allowed.",
         }
 
-    tool = TOOL_REGISTRY[name]
-
     try:
+        if for_agent and not isinstance(arguments, str):
+            raise ValueError("Model tool arguments must be JSON text.")
+
         if isinstance(arguments, str):
             if len(arguments) > MAX_ARGUMENT_LENGTH:
-                return {
-                    "status": "error",
-                    "error_type": "invalid_arguments",
-                    "message": "Tool arguments are too large.",
-                }
+                raise ValueError("Tool arguments are too large.")
 
-            arguments = json.loads(arguments)
+            arguments = json.loads(arguments, object_pairs_hook=_unique_argument_fields)
+        elif isinstance(arguments, dict):
+            encoded = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
+            if len(encoded) > MAX_ARGUMENT_LENGTH:
+                raise ValueError("Tool arguments are too large.")
 
         if not isinstance(arguments, dict):
-            return {
-                "status": "error",
-                "error_type": "invalid_arguments",
-                "message": "Arguments must be a JSON object.",
-            }
+            raise ValueError("Arguments must be a JSON object.")
 
-        validated = tool["schema"].model_validate(
-            arguments
-        )
-
-        validated_args = validated.model_dump()
+        tool = TOOL_REGISTRY[name]
+        schema = tool.get("selection_schema", tool["schema"]) if for_agent else tool["schema"]
+        return schema.model_validate(arguments).model_dump(), None
 
     except json.JSONDecodeError:
-        return {
+        return None, {
             "status": "error",
             "error_type": "invalid_json",
             "message": "Invalid JSON arguments.",
         }
 
     except ValidationError as error:
-        return {
+        return None, {
             "status": "error",
             "error_type": "validation_error",
             "message": "Tool argument validation failed.",
@@ -291,14 +297,29 @@ def execute_tool(
                     ),
                     "type": item["type"],
                 }
-                for item in error.errors()
+                for item in error.errors(include_input=False, include_context=False)
             ],
         }
+
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        return None, {
+            "status": "error",
+            "error_type": "invalid_arguments",
+            "message": "Invalid or oversized tool arguments.",
+        }
+
+
+def execute_tool(name: str, arguments: str | dict) -> dict:
+    """Validate and invoke a tool for Python callers after any required trip checks."""
+
+    validated_args, error = validate_tool_arguments(name, arguments)
+    if error is not None:
+        return error
 
     try:
         print(f"[Tool Registry] Executing: {name}")
 
-        result = tool["function"](
+        result = TOOL_REGISTRY[name]["function"](
             **validated_args
         )
 
@@ -306,6 +327,17 @@ def execute_tool(
             "status": "success",
             "tool": name,
             "data": result,
+        }
+
+    except ExecutionDeadline:
+        raise
+
+    except ProviderError as error:
+        return {
+            "status": "error",
+            "tool": name,
+            "error_type": error.error_type,
+            "message": str(error),
         }
 
     except ValueError:

@@ -3,6 +3,8 @@ import os
 import httpx
 from dotenv import load_dotenv
 
+from tools.provider import ProviderError, get_json
+
 load_dotenv()
 
 GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
@@ -32,7 +34,8 @@ def geocode_city(city: str) -> dict:
     if len(city) > 100:
         raise ValueError("City name is too long.")
 
-    response = httpx.get(
+    data = get_json(
+        httpx.get,
         GEOCODING_URL,
         params={
             "name": city.strip(),
@@ -41,23 +44,43 @@ def geocode_city(city: str) -> dict:
             "format": "json",
         },
         timeout=API_TIMEOUT,
+        provider="Open-Meteo geocoding",
+        component="geocoding",
     )
 
-    response.raise_for_status()
+    results = data.get("results", [])
 
-    results = response.json().get("results", [])
-
+    if not isinstance(results, list):
+        raise ProviderError("invalid_provider_response", "Open-Meteo returned invalid geocoding results.")
     if not results:
-        raise ValueError(f"City not found: {city}")
+        raise ProviderError("city_not_found", "The geocoding service could not find the requested city.")
 
     location = results[0]
+    if not isinstance(location, dict):
+        raise ProviderError("invalid_provider_response", "Open-Meteo returned an invalid location.")
 
+    name = location.get("name")
+    country = location.get("country", "")
+    latitude = location.get("latitude")
+    longitude = location.get("longitude")
+    if (
+        not isinstance(name, str) or not name.strip() or not isinstance(country, str)
+        or not valid_coordinates(latitude, longitude)
+    ):
+        raise ProviderError("invalid_provider_response", "Open-Meteo returned invalid location details.")
     return {
-        "name": location["name"],
-        "country": location.get("country", ""),
-        "latitude": location["latitude"],
-        "longitude": location["longitude"],
+        "name": name,
+        "country": country,
+        "latitude": latitude,
+        "longitude": longitude,
     }
+
+
+def valid_coordinates(latitude, longitude) -> bool:
+    return (
+        type(latitude) in (int, float) and -90 <= latitude <= 90
+        and type(longitude) in (int, float) and -180 <= longitude <= 180
+    )
 
 
 def get_categories(interests: list[str]) -> list[str]:
@@ -106,7 +129,7 @@ def search_places(
     api_key = os.getenv("GEOAPIFY_API_KEY", "").strip()
 
     if not api_key:
-        raise RuntimeError("GEOAPIFY_API_KEY is missing.")
+        raise ProviderError("provider_configuration", "Geoapify is not configured.")
 
     location = geocode_city(city)
 
@@ -115,70 +138,42 @@ def search_places(
 
     categories = get_categories(interests)
 
-    print(f"[Places] Searching in {location['name']}")
+    print("[Places] Searching for places.")
     print(f"[Places] Categories: {', '.join(categories)}")
 
-    try:
-        response = httpx.get(
-            PLACES_URL,
-            params={
-                "categories": ",".join(categories),
-                "filter": f"circle:{lon},{lat},{SEARCH_RADIUS}",
-                "bias": f"proximity:{lon},{lat}",
-                "limit": min(limit * 3, 60),
-                "apiKey": api_key,
-            },
-            timeout=API_TIMEOUT,
-        )
-
-        response.raise_for_status()
-
-        data = response.json()
-
-    except httpx.TimeoutException:
-        raise RuntimeError(
-            "Geoapify request timed out."
-        ) from None
-
-    except httpx.HTTPStatusError as error:
-        raise RuntimeError(
-            f"Geoapify HTTP error: {error.response.status_code}"
-        ) from None
-
-    except httpx.RequestError:
-        raise RuntimeError(
-            "Unable to connect to Geoapify."
-        ) from None
-
-    except ValueError:
-        raise RuntimeError(
-            "Geoapify returned invalid JSON."
-        ) from None
-
-    if not isinstance(data, dict):
-        raise RuntimeError("Invalid Geoapify response.")
+    data = get_json(
+        httpx.get,
+        PLACES_URL,
+        params={
+            "categories": ",".join(categories),
+            "filter": f"circle:{lon},{lat},{SEARCH_RADIUS}",
+            "bias": f"proximity:{lon},{lat}",
+            "limit": min(limit * 3, 60),
+            "apiKey": api_key,
+        },
+        timeout=API_TIMEOUT,
+        provider="Geoapify",
+        component="places",
+    )
 
     features = data.get("features")
 
     if not isinstance(features, list):
-        raise RuntimeError("Invalid Geoapify features.")
+        raise ProviderError("invalid_provider_response", "Geoapify returned invalid place records.")
 
     places = []
     seen_names = set()
 
     for feature in features:
-        properties = feature.get("properties", {})
+        properties = feature.get("properties") if isinstance(feature, dict) else None
+        if not isinstance(properties, dict):
+            continue
 
-        international = properties.get(
-            "name_international", {}
-        )
-
-        name = (
-            international.get("en")
-            or properties.get("name")
-        )
-
-        if not name:
+        international = properties.get("name_international")
+        name = international.get("en") if isinstance(international, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            name = properties.get("name")
+        if not isinstance(name, str):
             continue
 
         normalized_name = name.strip().casefold()
@@ -189,15 +184,19 @@ def search_places(
         latitude = properties.get("lat")
         longitude = properties.get("lon")
 
-        if latitude is None or longitude is None:
+        if not valid_coordinates(latitude, longitude):
             continue
 
         seen_names.add(normalized_name)
 
         place_categories = properties.get("categories", [])
+        if not isinstance(place_categories, list):
+            place_categories = []
 
-        datasource = properties.get("datasource", {})
+        datasource = properties.get("datasource")
+        datasource = datasource if isinstance(datasource, dict) else {}
         raw = datasource.get("raw", {})
+        raw = raw if isinstance(raw, dict) else {}
 
         osm_types = {
             "n": "node",
@@ -205,12 +204,13 @@ def search_places(
             "r": "relation",
         }
 
-        osm_type = osm_types.get(raw.get("osm_type"))
+        raw_osm_type = raw.get("osm_type")
+        osm_type = osm_types.get(raw_osm_type) if isinstance(raw_osm_type, str) else None
         osm_id = raw.get("osm_id")
 
         url = None
 
-        if osm_type and osm_id:
+        if osm_type and type(osm_id) in (int, str) and str(osm_id).isascii() and str(osm_id).isdigit():
             url = (
                 f"https://www.openstreetmap.org/"
                 f"{osm_type}/{osm_id}"
@@ -219,7 +219,7 @@ def search_places(
         places.append({
             "name": name,
             "category": max(
-                place_categories,
+                (category for category in place_categories if isinstance(category, str)),
                 key=len,
                 default="unknown",
             ),

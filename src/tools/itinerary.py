@@ -1,7 +1,7 @@
 import math
 from decimal import Decimal, ROUND_DOWN
 
-from tools.cost import validate_amount
+from tools.cost import currency_precision, normalize_currency, validate_amount
 from tools.places import get_categories
 
 
@@ -110,13 +110,15 @@ def validate_places(places: list[dict]) -> list[dict]:
             raise ValueError("Invalid place category.")
 
         valid_places.append({
-            "name": name.strip(),
+            "place_id": place.get("place_id"),
+            "name": name,
             "category": category,
             "latitude": latitude,
             "longitude": longitude,
             "address": place.get("address", ""),
             "source": place.get("source", ""),
             "url": place.get("url"),
+            "attribution": place.get("attribution", ""),
         })
 
     return valid_places
@@ -142,6 +144,7 @@ def optimize_itinerary(
     days: int,
     budget: float,
     interests: list[str],
+    currency: str = "USD",
 ) -> dict:
     """Build an itinerary using real places."""
 
@@ -151,6 +154,7 @@ def optimize_itinerary(
         )
 
     validate_amount(budget, "Budget")
+    currency = normalize_currency(currency)
 
     if not isinstance(interests, list):
         raise ValueError("Interests must be a list.")
@@ -196,7 +200,7 @@ def optimize_itinerary(
     allocation_per_activity = (
         activity_budget / selected_count
     ).quantize(
-        Decimal("0.01"),
+        currency_precision(currency),
         rounding=ROUND_DOWN,
     )
 
@@ -242,6 +246,7 @@ def optimize_itinerary(
 
         for index, place in enumerate(daily_places):
             activities.append({
+                "place_id": place["place_id"],
                 "name": place["name"],
                 "category": place["category"],
                 "time_of_day": TIME_SLOTS[index],
@@ -253,6 +258,7 @@ def optimize_itinerary(
                 "address": place["address"],
                 "source": place["source"],
                 "url": place["url"],
+                "attribution": place["attribution"],
             })
 
         day_cost = (
@@ -289,6 +295,7 @@ def optimize_itinerary(
             else "partial"
         ),
         "days": itinerary,
+        "currency": currency,
         "places_used": selected_count,
         "places_not_used": (
             len(valid_places) - selected_count

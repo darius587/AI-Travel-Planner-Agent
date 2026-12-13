@@ -2,6 +2,7 @@ from datetime import date
 
 from pydantic import ValidationError
 
+from execution_logger import trace_event
 from llm_json import Complete, ask_structured
 from models import PartialRequest, TravelRequest
 
@@ -12,18 +13,26 @@ def _prompt() -> str:
         "Reply with a single JSON object, no markdown:\n"
         '{"destination": string|null, "days": integer|null, '
         '"start_date": "YYYY-MM-DD"|null, "end_date": "YYYY-MM-DD"|null, '
-        '"budget": number|null, "currency": "USD", "interests": [string]}\n'
-        "Use null for anything the user did not state. Never guess. "
+        '"budget": number|null, "currency": string, "interests": [string]}\n'
+        "Preserve any explicitly stated duration and both dates. "
+        "Use USD if no currency was specified and an empty list if there are no interests. "
+        "Use null for other missing fields. Never guess. "
         f"Today is {date.today().isoformat()}."
     )
 
 
 def parse_travel_request(complete: Complete, text: str) -> PartialRequest:
+    trace_event("request_parsing", outcome="started")
     messages = [
         {"role": "system", "content": _prompt()},
         {"role": "user", "content": text},
     ]
-    return ask_structured(complete, messages, PartialRequest)
+    partial = ask_structured(complete, messages, PartialRequest)
+    trace_event(
+        "request_parsing", outcome="success", has_destination=bool(partial.destination),
+        has_budget=partial.budget is not None, has_dates=partial.start_date is not None or partial.end_date is not None,
+    )
+    return partial
 
 
 def check_request(partial: PartialRequest) -> tuple[TravelRequest | None, str | None]:
@@ -36,6 +45,7 @@ def check_request(partial: PartialRequest) -> tuple[TravelRequest | None, str | 
     if partial.budget is None:
         missing.append("budget")
     if missing:
+        trace_event("input_validation", phase="request", outcome="missing", missing_count=len(missing))
         return None, "I need a bit more information: " + ", ".join(missing) + "."
 
     try:
@@ -45,9 +55,15 @@ def check_request(partial: PartialRequest) -> tuple[TravelRequest | None, str | 
             budget=partial.budget,
             currency=partial.currency,
             start_date=partial.start_date,
+            end_date=partial.end_date,
             interests=partial.interests,
         )
     except ValidationError:
-        return None, ("Please check your request: the trip must be 1-14 days, "
-                      "the budget must be positive and the destination non-empty.")
+        trace_event("input_validation", phase="request", outcome="rejected", error_type="invalid_trip_request")
+        return None, (
+            "Please check the destination, interests, dates, and budget. "
+            "The trip must be 1-14 days, any dates must match that duration, "
+            "and the budget must be a supported amount and currency."
+        )
+    trace_event("input_validation", phase="request", outcome="accepted", days=request.days)
     return request, None

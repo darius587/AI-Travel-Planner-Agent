@@ -1,25 +1,36 @@
 import json
 import math
+import re
 
 from dataclasses import dataclass, field
-from datetime import timedelta
 from decimal import Decimal
+from time import monotonic
 
 from openai import OpenAI, OpenAIError
+from pydantic import ValidationError
 
-from config import Settings
+from config import DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_TOOL_CALLS, Settings
+from execution_logger import safe_error_type, safe_tool_name, trace_event
+from itinerary_validation import (
+    ItineraryVerificationError, TripReview, display_name, render_trip_details,
+    review_trip, validate_cost, validate_forecast, validate_itinerary,
+)
+from llm_client import InvalidCompletion, explain_error, read_completion, request_completion
 from models import TravelRequest
+from reliability import ExecutionDeadline, execution_deadline, remaining_time
 from tools.registry import (
+    MAX_ARGUMENT_LENGTH,
     get_tool_definitions,
     execute_tool,
+    validate_tool_arguments,
 )
+from tools.results import validate_tool_result
 
 
-MAX_TOOL_CALLS = 10
-MAX_ITERATIONS = 12
+MAX_TOOL_CALLS = DEFAULT_MAX_TOOL_CALLS
+MAX_ITERATIONS = DEFAULT_MAX_ITERATIONS
 MAX_ITINERARY_REVISIONS = 3
 MAX_STORED_PLACES = 200
-MAX_ARGUMENT_LENGTH = 50_000
 
 
 @dataclass
@@ -121,6 +132,9 @@ Rules:
 
 18. When multiple interests are provided,
     try to include places matching those interests.
+    Use the requested interests, a subset, or an empty
+    list for a general search. When a request has no
+    stated interests, choose suitable categories.
 
 19. Do not claim that an itinerary has been
     optimized if optimize_itinerary failed.
@@ -162,6 +176,12 @@ def validate_context(
     """Check arguments against the original request."""
 
     request = state.request
+
+    if request is None:
+        return error_result(
+            "missing_trip_context",
+            "Travel tools require a validated trip request.",
+        )
 
     if name == "optimize_itinerary":
 
@@ -249,8 +269,7 @@ def validate_context(
                 "Use the allocated activities budget.",
             )
 
-    if request is None:
-        return None
+        args["currency"] = request.currency
 
     if name in ("search_places", "get_weather"):
 
@@ -282,15 +301,11 @@ def validate_context(
                 "The user has not provided travel dates.",
             )
 
-        expected_end = request.start_date + timedelta(
-            days=request.days - 1
-        )
-
         if (
             args.get("start_date")
             != request.start_date.isoformat()
             or args.get("end_date")
-            != expected_end.isoformat()
+            != request.end_date.isoformat()
         ):
             return error_result(
                 "date_mismatch",
@@ -332,6 +347,15 @@ def validate_context(
                 "The allocation exceeds the user's budget.",
             )
 
+    if name in ("search_places", "optimize_itinerary") and request.interests:
+        requested = {interest.casefold() for interest in request.interests}
+        selected = {interest.casefold() for interest in args["interests"]}
+        if not selected <= requested:
+            return error_result(
+                "interests_mismatch",
+                "Use requested interests or an empty list for general results.",
+            )
+
     return None
 
 
@@ -339,23 +363,37 @@ def update_state(
     name: str,
     result: dict,
     state: AgentState,
-) -> None:
-    """Store tool results in agent state."""
+) -> dict:
+    """Store validated tool data and return the result to send to the model."""
 
-    if result.get("status") != "success":
+    result = validate_tool_result(name, result)
+    data = result.get("data")
+    request = state.request
+    checked_cost = None
+    if result["status"] == "success" and request is not None:
+        try:
+            if name == "estimate_cost":
+                checked_cost = validate_cost(request, data)
+            elif name == "get_weather" and data["status"] == "success":
+                validate_forecast(request, data)
+            elif name == "optimize_itinerary" and data["status"] != "unavailable":
+                cost = validate_cost(request, state.cost)
+                validate_itinerary(request, data, cost, state.places)
+        except ItineraryVerificationError as error:
+            result = error_result(error.error_type, str(error))
+
+    if result["status"] != "success":
 
         state.errors.append({
             "tool": name,
             "error_type": result.get("error_type"),
         })
 
-        return
-
-    data = result.get("data")
+        return result
 
     if name == "search_places":
 
-        if isinstance(data, list) and data:
+        if data:
 
             # Keep results from previous searches.
             existing_ids = {
@@ -363,8 +401,6 @@ def update_state(
                 or place["name"].casefold()
                 for place in state.places
             }
-
-            added = 0
 
             for place in data:
 
@@ -381,11 +417,6 @@ def update_state(
                     state.places.append(place.copy())
                     existing_ids.add(place_id)
 
-                    added += 1
-
-            if added > 0:
-                state.itinerary = None
-
             print(
                 f"[State] Stored places: "
                 f"{len(state.places)}"
@@ -393,40 +424,33 @@ def update_state(
 
     elif name == "get_weather":
 
-        if isinstance(data, dict):
+        if data["status"] == "success" or not state.weather:
             state.weather = data
 
     elif name == "estimate_cost":
-
-        if (
-            isinstance(data, dict)
-            and data.get("status") == "success"
-        ):
-
-            if (
-                state.request is not None
-                and Decimal(str(data["total_cost"]))
-                > Decimal(str(state.request.budget))
-            ):
-
-                state.errors.append({
-                    "tool": name,
-                    "error_type": "rounded_budget_exceeded",
-                })
-
-                return
-
-            state.cost = data
-            state.itinerary = None
+        state.cost = data
+        if checked_cost is not None and state.itinerary and state.itinerary["status"] != "unavailable":
+            try:
+                validate_itinerary(request, state.itinerary, checked_cost, state.places)
+            except ItineraryVerificationError:
+                state.itinerary = None
 
     elif name == "optimize_itinerary":
-
-        if isinstance(data, dict):
+        current = state.itinerary.get("status") if state.itinerary else None
+        if (
+            data["status"] == "success" or current in (None, "unavailable")
+            or (data["status"] == "partial" and current == "partial")
+        ):
             state.itinerary = data
+
+    return result
+
 
 def build_partial_answer(
     state: AgentState,
     reason: str,
+    *,
+    review: TripReview | None = None,
 ) -> str:
 
     lines = [
@@ -435,16 +459,22 @@ def build_partial_answer(
         "The travel plan is incomplete.",
     ]
 
-    if state.places:
+    if state.request is not None:
+        if review is None:
+            review = review_trip(state.request, state.places, state.cost, state.itinerary, state.weather)
+            trace_event("final_itinerary_verification", outcome="interrupted", issue_count=len(review.issues))
+        lines.extend(["", *render_trip_details(state.request, review, complete=False)])
+
+    if state.places and (review is None or review.itinerary is None):
         lines.append("")
         lines.append("Places found:")
 
         for place in state.places[:5]:
             lines.append(
-                f"- {place.get('name', 'Unknown place')}"
+                f"- {display_name(place.get('name', 'Unknown place'))}"
             )
 
-    if state.cost:
+    if state.request is None and state.cost:
         total = state.cost.get("total_cost")
         currency = state.cost.get("currency", "")
 
@@ -455,13 +485,14 @@ def build_partial_answer(
                 f"{total} {currency}"
             )
 
-    if state.weather:
+    if state.request is None and state.weather:
         lines.append("")
         lines.append(
-            "Weather information was collected."
+            "Weather information was collected." if state.weather.get("status") == "success"
+            else "Weather information is unavailable."
         )
 
-    if state.itinerary:
+    if state.request is None and state.itinerary:
         lines.append("")
         lines.append(
             "Itinerary data was collected, "
@@ -477,6 +508,30 @@ def build_partial_answer(
 
     return "\n".join(lines)
 
+
+def _tool_call_message(call, position: int) -> dict:
+    """Keep malformed tool names and oversized arguments out of the next LLM request."""
+
+    function = getattr(call, "function", None)
+    name = getattr(function, "name", None)
+    arguments = getattr(function, "arguments", None)
+    call_id = getattr(call, "id", None)
+    return {
+        "id": call_id if isinstance(call_id, str) and call_id else f"invalid_call_{position}",
+        "type": "function",
+        "function": {
+            "name": (
+                name if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name)
+                else "invalid_tool_name"
+            ),
+            "arguments": (
+                arguments if isinstance(arguments, str) and len(arguments) <= MAX_ARGUMENT_LENGTH
+                else "{}"
+            ),
+        },
+    }
+
+
 def run_agent(
     client: OpenAI,
     settings: Settings,
@@ -485,7 +540,44 @@ def run_agent(
 ) -> tuple[str, AgentState]:
     """Run a bounded LLM tool-calling loop."""
 
+    if request is not None:
+        try:
+            request = TravelRequest.model_validate(request)
+        except ValidationError:
+            state = AgentState(status="failed", stop_reason="invalid_trip_context")
+            trace_event("input_validation", phase="agent", outcome="rejected", error_type=state.stop_reason)
+            return "Please provide a valid travel request.", state
+
     state = AgentState(request=request)
+    try:
+        with execution_deadline(settings.request_timeout):
+            return _run_agent(client, settings, user_text, state)
+    except ExecutionDeadline:
+        trace_event("deadline_exceeded", phase="agent")
+        return _stop_after_failure(state, "request_deadline", "The request timed out.")
+    except KeyboardInterrupt:
+        trace_event("user_cancelled", phase="agent")
+        return _stop_after_failure(state, "cancelled", "The request was cancelled.")
+
+
+def _stop_after_failure(state: AgentState, reason: str, message: str) -> tuple[str, AgentState]:
+    useful_data = (
+        state.places or state.cost
+        or (state.weather and state.weather.get("status") == "success")
+        or (state.itinerary and state.itinerary.get("status") in ("success", "partial"))
+    )
+    state.status = "partial" if useful_data else "failed"
+    state.stop_reason = reason
+    return build_partial_answer(state, message), state
+
+
+def _run_agent(
+    client: OpenAI,
+    settings: Settings,
+    user_text: str,
+    state: AgentState,
+) -> tuple[str, AgentState]:
+    request = state.request
 
     messages = [
         {
@@ -509,128 +601,83 @@ def run_agent(
         })
 
     definitions = get_tool_definitions()
+    iteration_limit = min(MAX_ITERATIONS, settings.max_iterations)
+    tool_call_limit = min(MAX_TOOL_CALLS, settings.max_tool_calls)
+    consecutive_failures = 0
 
-    for iteration in range(MAX_ITERATIONS):
-
+    for iteration in range(iteration_limit):
+        remaining_time()
         state.iterations = iteration + 1
+        trace_event("agent_iteration", iteration=state.iterations, tool_calls=state.tool_calls)
 
         print(
             f"\n[Agent] Iteration "
-            f"{iteration + 1}/{MAX_ITERATIONS}"
+            f"{iteration + 1}/{iteration_limit}"
         )
 
         try:
-            response = client.chat.completions.create(
-            model=settings.model,
-            messages=messages,
-            tools=definitions,
-            tool_choice="auto",
-            temperature=0.2,
+            response = request_completion(
+                client, settings, messages=messages, tools=definitions,
+                tool_choice="auto", temperature=0.2,
             )
+            content, tool_calls = read_completion(response)
+        except InvalidCompletion as error:
+            state.errors.append({"tool": "llm", "error_type": error.stop_reason})
+            return _stop_after_failure(state, error.stop_reason, str(error))
 
         except OpenAIError as exc:
-
             state.errors.append({
-            "tool": "llm",
-            "error_type": type(exc).__name__,
+                "tool": "llm",
+                "error_type": type(exc).__name__,
             })
-            state.status = (
-                "partial"
-                if state.places or state.weather
-                or state.cost or state.itinerary
-                else "failed"
-            )
-
-            state.stop_reason = "llm_error"
-
-            print(
-                f"[Agent] LLM error: "
-                f"{type(exc).__name__}"
-            )
-
-            return (
-                build_partial_answer(
-                state,
-                "The AI service is temporarily unavailable. "
-                "Please try again later.",
-                ),
-                state,
-            )           
-
-        if not response.choices:
-
-            state.status = "failed"
-            state.stop_reason = "empty_llm_response"
-
-            return "The model returned no response.", state
-
-        message = response.choices[0].message
-        tool_calls = message.tool_calls or []
+            return _stop_after_failure(state, "llm_error", explain_error(exc))
 
         if not tool_calls:
-
-            answer = message.content or ""
-
+            answer = content or ""
             if not answer.strip():
-
-                state.status = "failed"
-                state.stop_reason = "empty_final_answer"
-
-                return "No final answer was generated.", state
-
-            if request is None:
-
-                state.status = "unverified"
-
-            elif (
-                state.itinerary
-                and state.itinerary.get("status") == "success"
-                and state.itinerary.get("within_budget")
-                and state.cost
-                and (
-                    request.start_date is None
-                    or (
-                        state.weather
-                        and state.weather.get("status")
-                        == "success"
-                    )
-                )
-            ):
-
-                state.status = "completed"
-
-            else:
-
-                state.status = "partial"
+                state.errors.append({"tool": "llm", "error_type": "empty_final_answer"})
+                return _stop_after_failure(state, "empty_final_answer", "No final answer was generated.")
 
             state.stop_reason = "final_answer"
+            if request is None:
+                state.status = "unverified"
+                trace_event("final_itinerary_verification", outcome="skipped")
+                return answer, state
 
-            return answer, state
+            review = review_trip(request, state.places, state.cost, state.itinerary, state.weather)
+            if not review.issues:
+                state.status = "completed"
+                trace_event("final_itinerary_verification", outcome="passed", issue_count=0)
+                return "\n".join(render_trip_details(request, review, complete=True)), state
 
+            if state.places or review.cost or review.itinerary or review.forecast:
+                state.status = "partial"
+                reason = "Here are the trip details I could verify."
+            else:
+                state.status = "failed"
+                reason = "I could not produce a verified itinerary for this request."
+            trace_event("final_itinerary_verification", outcome=state.status, issue_count=len(review.issues))
+            return build_partial_answer(state, reason, review=review), state
+
+        tool_calls = tool_calls[:tool_call_limit - state.tool_calls + 1]
         assistant_message = {
             "role": "assistant",
-            "content": message.content,
+            "content": content,
             "tool_calls": [
-                {
-                    "id": call.id,
-                    "type": "function",
-                    "function": {
-                        "name": call.function.name,
-                        "arguments": call.function.arguments,
-                    },
-                }
-                for call in tool_calls
+                _tool_call_message(call, position)
+                for position, call in enumerate(tool_calls, start=1)
             ],
         }
 
         messages.append(assistant_message)
 
-        for call in tool_calls:
-
-            if state.tool_calls >= MAX_TOOL_CALLS:
+        for call, wire_call in zip(tool_calls, assistant_message["tool_calls"]):
+            remaining_time()
+            if state.tool_calls >= tool_call_limit:
 
                 state.status = "partial"
                 state.stop_reason = "tool_call_limit"
+                trace_event("execution_limit_reached", limit="tool_calls", limit_value=tool_call_limit)
 
                 return (
                     build_partial_answer(
@@ -642,35 +689,37 @@ def run_agent(
 
             state.tool_calls += 1
 
-            name = call.function.name
-            raw_arguments = call.function.arguments
+            function = getattr(call, "function", None)
+            name = wire_call["function"]["name"]
+            tool_fields = {"tool": name, "call": state.tool_calls, "iteration": state.iterations}
+            trace_event("tool_requested", **tool_fields)
+            args, result = validate_tool_arguments(
+                getattr(function, "name", None),
+                getattr(function, "arguments", None),
+                for_agent=True,
+            )
+            if result is None:
+                trace_event(
+                    "argument_validation", **tool_fields, outcome="accepted",
+                    days=args.get("days"), place_count=len(args.get("places", [])),
+                    interest_count=len(args.get("interests", [])), has_dates="start_date" in args,
+                    has_budget=any(field in args for field in ("budget", "daily_budget")),
+                    has_destination="city" in args, result_limit=args.get("limit"),
+                )
+            else:
+                error_type = result["error_type"]
+                if error_type == "unauthorized_tool":
+                    trace_event("unauthorized_action_blocked", **tool_fields, error_type=error_type)
+                trace_event(
+                    "argument_validation", **tool_fields, error_type=error_type,
+                    outcome="skipped" if error_type == "unauthorized_tool" else "rejected",
+                )
 
             print(
                 f"[Agent] Tool call "
-                f"{state.tool_calls}/{MAX_TOOL_CALLS}: "
-                f"{name}"
+                f"{state.tool_calls}/{tool_call_limit}: "
+                f"{safe_tool_name(name)}"
             )
-
-            result = None
-
-            try:
-
-                if len(raw_arguments) > MAX_ARGUMENT_LENGTH:
-                    raise ValueError("Arguments too large.")
-
-                args = json.loads(raw_arguments)
-
-                if not isinstance(args, dict):
-                    raise ValueError("Expected JSON object.")
-
-            except (ValueError, TypeError):
-
-                args = {}
-
-                result = error_result(
-                    "invalid_arguments",
-                    "Invalid tool arguments.",
-                )
 
             if result is None:
 
@@ -703,34 +752,41 @@ def run_agent(
                         "revision_limit",
                         "Itinerary revision limit reached.",
                     )
+                    trace_event(
+                        "execution_limit_reached", **tool_fields, limit="itinerary_revisions",
+                        limit_value=MAX_ITINERARY_REVISIONS,
+                    )
 
                 else:
 
                     state.itinerary_revisions += 1
 
-            if result is None:
-
-                result = execute_tool(name, args)
-
-                if (
-                    name == "estimate_cost"
-                    and result.get("status") == "success"
-                    and request is not None
-                    and Decimal(
-                        str(result["data"]["total_cost"])
-                    ) > Decimal(str(request.budget))
-                ):
-
-                    result = error_result(
-                        "budget_exceeded",
-                        "Rounded allocation exceeds budget.",
-                    )
-
-            update_state(
-                name,
-                result,
-                state,
+            dispatched = result is None
+            trace_event(
+                "guardrail_decision", **tool_fields, outcome="accepted" if dispatched else "blocked",
+                error_type=None if dispatched else result.get("error_type"),
             )
+            before = (len(state.places), state.weather, state.cost, state.itinerary)
+            if dispatched:
+                remaining_time()
+                started = monotonic()
+                trace_event("tool_execution_started", **tool_fields)
+                try:
+                    result = execute_tool(name, args)
+                    remaining_time()
+                except (Exception, KeyboardInterrupt) as error:
+                    error_type = (
+                        "request_deadline" if isinstance(error, ExecutionDeadline)
+                        else "cancelled" if isinstance(error, KeyboardInterrupt) else type(error).__name__
+                    )
+                    trace_event(
+                        "tool_execution_failed", **tool_fields, error_type=error_type,
+                        duration_ms=round((monotonic() - started) * 1000),
+                    )
+                    trace_event("state_preserved", **tool_fields, places_found=len(state.places))
+                    raise
+
+            result = update_state(name, result, state)
 
             data = result.get("data")
 
@@ -747,18 +803,47 @@ def run_agent(
                 "error_type": result.get("error_type"),
             })
 
+            if dispatched:
+                trace_event(
+                    "tool_execution_succeeded" if result["status"] == "success" else "tool_execution_failed",
+                    **tool_fields, outcome=outcome, error_type=result.get("error_type"),
+                    duration_ms=round((monotonic() - started) * 1000),
+                )
+            after = (len(state.places), state.weather, state.cost, state.itinerary)
+            trace_event(
+                "state_updated" if before != after else "state_preserved", **tool_fields,
+                places_found=len(state.places), cost_calculated=state.cost is not None,
+                itinerary_generated=state.itinerary is not None,
+            )
+
+            if dispatched:
+                if result["status"] == "success":
+                    consecutive_failures = 0
+                elif result.get("error_type") not in (
+                    "budget_exceeded", "invalid_input", "invalid_arguments", "validation_error", "invalid_json",
+                ):
+                    consecutive_failures += 1
+                if consecutive_failures >= settings.max_consecutive_tool_failures:
+                    state.status = "partial"
+                    state.stop_reason = "tool_failure_limit"
+                    trace_event(
+                        "execution_limit_reached", limit="consecutive_tool_failures",
+                        limit_value=settings.max_consecutive_tool_failures,
+                    )
+                    return build_partial_answer(state, "Tools failed repeatedly. Please try again."), state
+
             print(f"[Agent] Outcome: {outcome}")
 
             if result.get("error_type"):
 
                 print(
                     f"[Agent] Error: "
-                    f"{result['error_type']}"
+                    f"{safe_error_type(result['error_type'])}"
                 )
 
             messages.append({
                 "role": "tool",
-                "tool_call_id": call.id,
+                "tool_call_id": wire_call["id"],
                 "content": json.dumps(
                     result,
                     ensure_ascii=False,
@@ -767,6 +852,7 @@ def run_agent(
 
     state.status = "partial"
     state.stop_reason = "iteration_limit"
+    trace_event("execution_limit_reached", limit="iterations", limit_value=iteration_limit)
 
     return (
         build_partial_answer(

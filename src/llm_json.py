@@ -3,6 +3,9 @@ from typing import Callable, TypeVar
 
 from pydantic import BaseModel
 
+from execution_logger import trace_event
+from llm_client import InvalidCompletion
+
 Complete = Callable[[list[dict]], str]
 T = TypeVar("T", bound=BaseModel)
 
@@ -28,18 +31,38 @@ def ask_structured(
 ) -> T:
     messages = list(messages)
     last_error = "unknown"
-    for _ in range(retries + 1):
-        raw = complete(messages)
+    for attempt in range(retries + 1):
+        raw = None
         try:
-            obj = model_cls.model_validate(json.loads(extract_json(raw)))
-            if check:
-                check(obj)  # бизнес-проверки: бросает ValueError
-            return obj
-        except ValueError as e:  # JSONDecodeError и pydantic ValidationError тоже ValueError
-            last_error = str(e)[:500]
-            messages += [
-                {"role": "assistant", "content": raw},
-                {"role": "user",
-                 "content": f"Your answer was invalid: {last_error}\nReturn corrected JSON only."},
-            ]
+            raw = complete(messages)
+        except InvalidCompletion as error:
+            last_error = str(error)
+        else:
+            try:
+                if not isinstance(raw, str):
+                    raise ValueError("The model answer was not text.")
+                obj = model_cls.model_validate(json.loads(extract_json(raw)))
+                if check:
+                    check(obj)
+                if attempt:
+                    trace_event("recovery_succeeded", component="structured_output", attempts=attempt + 1)
+                return obj
+            except (ValueError, RecursionError) as error:
+                last_error = str(error)[:500]
+
+        if attempt < retries:
+            trace_event(
+                "retry_scheduled", component="structured_output", attempt=attempt + 1,
+                error_type="invalid_structured_response", wait_ms=0,
+            )
+            if isinstance(raw, str) and raw:
+                messages.append({"role": "assistant", "content": raw})
+            messages.append({
+                "role": "user",
+                "content": f"Your answer was invalid: {last_error}\nReturn corrected JSON only.",
+            })
+    trace_event(
+        "recovery_exhausted", component="structured_output", attempts=retries + 1,
+        error_type="invalid_structured_response", outcome="error",
+    )
     raise StructuredOutputError(f"Model failed to produce valid output: {last_error}")

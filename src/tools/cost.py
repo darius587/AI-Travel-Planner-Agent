@@ -1,5 +1,6 @@
 import math
 from decimal import Decimal, ROUND_HALF_UP
+from typing import Literal, get_args
 
 
 BUDGET_DISTRIBUTION = {
@@ -9,7 +10,7 @@ BUDGET_DISTRIBUTION = {
     "reserve": Decimal("0.10"),
 }
 
-SUPPORTED_CURRENCIES = {
+Currency = Literal[
     "USD",
     "EUR",
     "KZT",
@@ -19,7 +20,22 @@ SUPPORTED_CURRENCIES = {
     "AED",
     "JPY",
     "CNY",
-}
+]
+SUPPORTED_CURRENCIES = frozenset(get_args(Currency))
+MAX_AMOUNT = 1_000_000_000
+
+
+def normalize_currency(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Currency must be a string.")
+    currency = value.strip().upper()
+    if currency not in SUPPORTED_CURRENCIES:
+        raise ValueError("Unsupported currency.")
+    return currency
+
+
+def currency_precision(currency: str) -> Decimal:
+    return Decimal("1") if currency == "JPY" else Decimal("0.01")
 
 
 def validate_amount(value: float, name: str) -> None:
@@ -36,7 +52,7 @@ def validate_amount(value: float, name: str) -> None:
     if value < 0:
         raise ValueError(f"{name} cannot be negative.")
 
-    if value > 1_000_000_000:
+    if value > MAX_AMOUNT:
         raise ValueError(f"{name} is too large.")
 
 
@@ -61,21 +77,8 @@ def estimate_cost(
             "Daily budget must be positive."
         )
 
-    if not isinstance(currency, str):
-        raise ValueError("Currency must be a string.")
-
-    currency = currency.strip().upper()
-
-    if currency not in SUPPORTED_CURRENCIES:
-        raise ValueError(
-            f"Unsupported currency: {currency}"
-        )
-
-    precision = (
-        Decimal("1")
-        if currency == "JPY"
-        else Decimal("0.01")
-    )
+    currency = normalize_currency(currency)
+    precision = currency_precision(currency)
 
     def money(value: Decimal) -> Decimal:
         return value.quantize(
@@ -115,7 +118,6 @@ def estimate_cost(
     total = daily_total + transport
 
     print(f"[Cost] Calculating budget for {days} days")
-    print(f"[Cost] Total: {total} {currency}")
 
     return {
         "status": "success",

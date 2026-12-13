@@ -1,8 +1,10 @@
+import math
 from datetime import date, timedelta
 
 import httpx
 
 from tools.places import geocode_city
+from tools.provider import ProviderError, get_json
 
 WEATHER_URL = "https://api.open-meteo.com/v1/forecast"
 
@@ -105,60 +107,34 @@ def get_weather(
 
     location = geocode_city(city)
 
-    print(f"[Weather] Getting forecast for {city}")
-    print(f"[Weather] Dates: {start_date} - {end_date}")
+    print("[Weather] Getting forecast.")
 
-    try:
-        response = httpx.get(
-            WEATHER_URL,
-            params={
-                "latitude": location["latitude"],
-                "longitude": location["longitude"],
-                "start_date": start_date,
-                "end_date": end_date,
-                "daily": (
-                    "weather_code,"
-                    "temperature_2m_max,"
-                    "temperature_2m_min,"
-                    "precipitation_probability_max"
-                ),
-                "timezone": "auto",
-                "temperature_unit": "celsius",
-            },
-            timeout=API_TIMEOUT,
-        )
-
-        response.raise_for_status()
-        data = response.json()
-
-    except httpx.TimeoutException:
-        raise RuntimeError(
-            "Weather API request timed out."
-        ) from None
-
-    except httpx.HTTPStatusError as error:
-        raise RuntimeError(
-            f"Weather API HTTP error: "
-            f"{error.response.status_code}"
-        ) from None
-
-    except httpx.RequestError:
-        raise RuntimeError(
-            "Unable to connect to Weather API."
-        ) from None
-
-    except ValueError:
-        raise RuntimeError(
-            "Weather API returned invalid JSON."
-        ) from None
-
-    if not isinstance(data, dict):
-        raise RuntimeError("Invalid weather response.")
+    data = get_json(
+        httpx.get,
+        WEATHER_URL,
+        params={
+            "latitude": location["latitude"],
+            "longitude": location["longitude"],
+            "start_date": start_date,
+            "end_date": end_date,
+            "daily": (
+                "weather_code,"
+                "temperature_2m_max,"
+                "temperature_2m_min,"
+                "precipitation_probability_max"
+            ),
+            "timezone": "auto",
+            "temperature_unit": "celsius",
+        },
+        timeout=API_TIMEOUT,
+        provider="Open-Meteo forecast",
+        component="forecast",
+    )
 
     daily = data.get("daily")
 
     if not isinstance(daily, dict):
-        raise RuntimeError("Daily weather data is missing.")
+        raise ProviderError("invalid_provider_response", "Daily forecast data is missing.")
 
     required_fields = [
         "time",
@@ -176,31 +152,35 @@ def get_weather(
     for field in required_fields:
         values = daily.get(field)
 
-        if not isinstance(values, list):
-            raise RuntimeError(
-                f"Missing weather field: {field}"
-            )
-
-        if len(values) != len(expected_dates):
-            raise RuntimeError(
-                f"Incomplete weather field: {field}"
-            )
+        if not isinstance(values, list) or len(values) != len(expected_dates):
+            raise ProviderError("invalid_provider_response", f"Missing or incomplete forecast field: {field}.")
 
     if daily["time"] != expected_dates:
-        raise RuntimeError("Unexpected forecast dates.")
+        raise ProviderError("invalid_provider_response", "The forecast contains unexpected dates.")
 
     forecast = []
 
     for i, day in enumerate(daily["time"]):
         code = daily["weather_code"][i]
+        high = daily["temperature_2m_max"][i]
+        low = daily["temperature_2m_min"][i]
+        probability = daily["precipitation_probability_max"][i]
+        if (
+            type(code) is not int
+            or not all(
+                type(value) is int or (type(value) is float and math.isfinite(value))
+                for value in (high, low)
+            )
+            or low > high
+            or type(probability) not in (int, float) or not 0 <= probability <= 100
+        ):
+            raise ProviderError("invalid_provider_response", "The forecast contains invalid measurements.")
 
         forecast.append({
             "date": day,
-            "temperature_max": daily["temperature_2m_max"][i],
-            "temperature_min": daily["temperature_2m_min"][i],
-            "rain_probability": daily[
-                "precipitation_probability_max"
-            ][i],
+            "temperature_max": high,
+            "temperature_min": low,
+            "rain_probability": probability,
             "condition": describe_weather(code),
         })
 
@@ -208,7 +188,10 @@ def get_weather(
 
     return {
         "status": "success",
+        "requested_city": city,
         "city": location["name"],
+        "start_date": start_date,
+        "end_date": end_date,
         "country": location["country"],
         "source": "Open-Meteo",
         "temperature_unit": "Celsius",

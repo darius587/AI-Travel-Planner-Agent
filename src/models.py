@@ -1,16 +1,43 @@
-from datetime import date
-from typing import Literal
+from datetime import date, timedelta
+from decimal import Decimal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints,
+    field_validator, model_validator,
+)
+
+from tools.cost import Currency, MAX_AMOUNT, currency_precision, normalize_currency
+
+
+MAX_TRIP_DAYS = 14
+TripDays = Annotated[int, Field(strict=True, ge=1, le=MAX_TRIP_DAYS)]
+Destination = Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=100)]
+Interest = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+Interests = Annotated[list[Interest], Field(max_length=10)]
+CurrencyCode = Annotated[Currency, BeforeValidator(normalize_currency)]
+
+
+def parse_trip_date(value: object) -> date:
+    if type(value) is date:
+        return value
+    if isinstance(value, str):
+        parsed = date.fromisoformat(value)
+        if parsed.isoformat() == value:
+            return parsed
+    raise ValueError("Use a calendar date in YYYY-MM-DD format.")
+
+
+TripDate = Annotated[date, BeforeValidator(parse_trip_date)]
 
 
 class PartialRequest(BaseModel):
     """Что модель смогла извлечь из текста. Всё необязательное."""
     destination: str | None = None
-    days: int | None = None
-    start_date: date | None = None
-    end_date: date | None = None
-    budget: float | None = None
+    days: Annotated[int, Field(strict=True)] | None = None
+    start_date: TripDate | None = None
+    end_date: TripDate | None = None
+    budget: Annotated[float, Field(strict=True, allow_inf_nan=False)] | None = None
     currency: str = "USD"
     interests: list[str] = Field(default_factory=list)
 
@@ -29,12 +56,34 @@ class PartialRequest(BaseModel):
 
 class TravelRequest(BaseModel):
     """Полный валидный запрос."""
-    destination: str = Field(min_length=2)
-    days: int = Field(ge=1, le=14)
-    budget: float = Field(gt=0)
-    currency: str = Field(default="USD", min_length=3, max_length=3)
-    start_date: date | None = None
-    interests: list[str] = Field(default_factory=list)
+    model_config = ConfigDict(revalidate_instances="always")
+
+    destination: Destination
+    days: TripDays
+    budget: float = Field(strict=True, gt=0, le=MAX_AMOUNT, allow_inf_nan=False)
+    currency: CurrencyCode = "USD"
+    start_date: TripDate | None = None
+    interests: Interests = Field(default_factory=list)
+    end_date: TripDate | None = None
+
+    @model_validator(mode="after")
+    def check_trip(self):
+        if self.start_date is not None and self.end_date is not None:
+            if (self.end_date - self.start_date).days + 1 != self.days:
+                raise ValueError("Travel dates must be ordered and match the trip duration.")
+        else:
+            offset = timedelta(days=self.days - 1)
+            try:
+                if self.start_date is not None:
+                    self.end_date = self.start_date + offset
+                elif self.end_date is not None:
+                    self.start_date = self.end_date - offset
+            except OverflowError:
+                raise ValueError("Travel dates are outside the supported calendar.") from None
+
+        if Decimal(str(self.budget)) < self.days * currency_precision(self.currency):
+            raise ValueError("The budget is too small for the duration and currency.")
+        return self
 
 
 class Activity(BaseModel):

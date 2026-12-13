@@ -1,22 +1,17 @@
 
 from typing import Literal
 
-from openai import (
-    OpenAI,
-    APIConnectionError,
-    APIStatusError,
-    APITimeoutError,
-    AuthenticationError,
-    RateLimitError,
-)
+from openai import OpenAI, OpenAIError
 
 from pydantic import BaseModel
 
 from config import Settings, get_settings
+from llm_client import InvalidCompletion, explain_error, read_completion, request_completion
 from llm_json import StructuredOutputError, ask_structured
 from parser import parse_travel_request, check_request
 from agent import run_agent, AgentState
-from execution_logger import save_execution
+from execution_logger import execution_trace, safe_error_type, safe_tool_name, save_execution, trace_event
+from reliability import ExecutionDeadline, execution_deadline
 
 
 EXIT_COMMANDS = {
@@ -37,7 +32,7 @@ def build_client(settings: Settings) -> OpenAI:
         api_key=settings.api_key,
         base_url=settings.base_url,
         timeout=settings.timeout,
-        max_retries=settings.max_retries,
+        max_retries=0,
     )
 
 
@@ -48,24 +43,22 @@ def ask_llm(
     temperature: float = 0.2,
 ) -> str:
 
-    response = client.chat.completions.create(
-        model=settings.model,
+    response = request_completion(
+        client,
+        settings,
         messages=messages,
         temperature=temperature,
     )
 
-    if not response.choices:
-        raise RuntimeError("Empty LLM response.")
-
-    content = response.choices[0].message.content
-
-    if not content:
-        raise RuntimeError("Empty LLM content.")
+    content, tool_calls = read_completion(response)
+    if not content or not content.strip() or tool_calls:
+        raise InvalidCompletion("invalid_structured_response", "Expected nonempty text without tool calls.")
 
     return content
 
 
 def classify_request(complete, text: str) -> str:
+    trace_event("intent_classification", outcome="started")
 
     messages = [
         {
@@ -94,27 +87,8 @@ def classify_request(complete, text: str) -> str:
         RequestIntent,
     )
 
+    trace_event("intent_classification", outcome="success", intent=result.intent)
     return result.intent
-
-
-def explain_error(error: Exception) -> str:
-
-    if isinstance(error, AuthenticationError):
-        return "Authentication failed. Check your API key."
-
-    if isinstance(error, RateLimitError):
-        return "API rate limit reached. Try again later."
-
-    if isinstance(error, APITimeoutError):
-        return "The LLM request timed out."
-
-    if isinstance(error, APIConnectionError):
-        return "Unable to connect to the LLM provider."
-
-    if isinstance(error, APIStatusError):
-        return f"API error: HTTP {error.status_code}"
-
-    return f"Unexpected error: {type(error).__name__}"
 
 
 def print_execution_summary(state: AgentState) -> None:
@@ -144,7 +118,7 @@ def print_execution_summary(state: AgentState) -> None:
 
             print(
                 f"  {action['call']}. "
-                f"{action['tool']} "
+                f"{safe_tool_name(action['tool'])} "
                 f"-> {action['outcome']}"
             )
 
@@ -152,7 +126,7 @@ def print_execution_summary(state: AgentState) -> None:
 
                 print(
                     f"     Error: "
-                    f"{action['error_type']}"
+                    f"{safe_error_type(action['error_type'])}"
                 )
 
     print("=" * 50)
@@ -192,6 +166,92 @@ def print_help() -> None:
     print("=" * 50)
 
 
+def _run_turn(user_input: str, pending: str, client: OpenAI, settings: Settings) -> str:
+    with execution_trace():
+        state = AgentState(status="failed", stop_reason="unexpected_error")
+        phase = "input"
+        try:
+            text = f"{pending} {user_input}".strip()
+            if len(user_input) > 5000 or len(text) > 10000:
+                state.stop_reason = "input_too_long"
+                trace_event("input_validation", phase=phase, outcome="rejected", error_type=state.stop_reason)
+                if len(user_input) > 5000:
+                    print("Your message is too long.")
+                    return pending
+                print("Request is too long. Please start again.")
+                return ""
+
+            trace_event("input_validation", phase=phase, outcome="accepted")
+
+            def complete(messages: list[dict]) -> str:
+                return ask_llm(client, settings, messages)
+
+            with execution_deadline(settings.request_timeout):
+                phase = "classification"
+                if pending:
+                    intent = "travel_plan"
+                    trace_event("intent_classification", outcome="skipped", intent=intent)
+                else:
+                    intent = classify_request(complete, text)
+
+                request = None
+                if intent == "travel_plan":
+                    phase = "parsing"
+                    partial = parse_travel_request(complete, text)
+                    phase = "request"
+                    request, question = check_request(partial)
+                    if question:
+                        state.status = "clarification"
+                        state.stop_reason = "clarification_required"
+                        trace_event("clarification_required")
+                        print(f"\nAgent: {question}")
+                        return text
+                    if request is None:
+                        state.stop_reason = "invalid_trip_request"
+                        print("Invalid travel request.")
+                        return ""
+
+                phase = "agent"
+                state.request = request
+                pending = ""
+                answer, state = run_agent(client=client, settings=settings, user_text=text, request=request)
+
+            print(f"\nAgent:\n{answer}")
+            print_execution_summary(state)
+            return ""
+
+        except StructuredOutputError:
+            state.stop_reason = "invalid_structured_response"
+            trace_event("input_validation", phase=phase, outcome="rejected", error_type=state.stop_reason)
+            print("\nAgent: Unable to understand the request. Please try again.")
+            return ""
+        except ExecutionDeadline:
+            state.stop_reason = "request_deadline"
+            trace_event("deadline_exceeded", phase=phase)
+            print("\nAgent: The request timed out. Please try again.")
+            return pending
+        except KeyboardInterrupt:
+            state.stop_reason = "cancelled"
+            trace_event("user_cancelled", phase=phase)
+            print("\nAgent: Request cancelled.")
+            return ""
+        except OpenAIError as error:
+            state.stop_reason = "llm_error"
+            state.errors.append({"tool": "llm", "error_type": type(error).__name__})
+            print(f"\nAgent: {explain_error(error)}")
+            return pending
+        except Exception as error:
+            state.errors.append({"tool": "llm", "error_type": type(error).__name__})
+            print(f"\nAgent: {explain_error(error)}")
+            return pending
+        finally:
+            try:
+                execution_id = save_execution(state=state, model=settings.model)
+                print(f"[Log] Execution saved: {execution_id}")
+            except Exception:
+                print("[Log] Unable to save execution.")
+
+
 def main() -> None:
 
     try:
@@ -208,21 +268,11 @@ def main() -> None:
 
         return
 
-    def complete(messages: list[dict]) -> str:
-
-        return ask_llm(
-            client,
-            settings,
-            messages,
-        )
-
     pending = ""
 
     print("=" * 50)
     print("AI TRAVEL PLANNER AGENT")
     print("=" * 50)
-
-    print(f"Model: {settings.model}")
 
     print("\nAvailable tools:")
     print("  1. Search Places")
@@ -271,111 +321,7 @@ def main() -> None:
             print("Conversation reset.")
             continue
 
-        if len(user_input) > 5000:
-
-            print("Your message is too long.")
-            continue
-
-        text = f"{pending} {user_input}".strip()
-
-        if len(text) > 10000:
-
-            pending = ""
-
-            print(
-                "Request is too long. "
-                "Please start again."
-            )
-
-            continue
-
-        try:
-
-            if pending:
-
-                intent = "travel_plan"
-
-            else:
-
-                intent = classify_request(
-                    complete,
-                    text,
-                )
-
-            request = None
-
-            if intent == "travel_plan":
-
-                partial = parse_travel_request(
-                    complete,
-                    text,
-                )
-
-                request, question = check_request(
-                    partial
-                )
-
-                if question:
-
-                    pending = text
-
-                    print(f"\nAgent: {question}")
-                    continue
-
-                if request is None:
-
-                    print("Invalid travel request.")
-
-                    pending = ""
-                    continue
-
-            pending = ""
-
-            answer, state = run_agent(
-                client=client,
-                settings=settings,
-                user_text=text,
-                request=request,
-            )
-
-            print(f"\nAgent:\n{answer}")
-
-            print_execution_summary(state)
-
-            # Save the execution log.
-            try:
-
-                execution_id = save_execution(
-                    state=state,
-                    model=settings.model,
-                )
-
-                print(
-                    f"[Log] Execution saved: "
-                    f"{execution_id}"
-                )
-
-            except Exception as log_error:
-
-                print(
-                    f"[Log] Unable to save execution: "
-                    f"{type(log_error).__name__}"
-                )
-
-        except StructuredOutputError:
-
-            pending = ""
-
-            print(
-                "\nAgent: Unable to understand "
-                "the request. Please try again."
-            )
-
-        except Exception as error:
-
-            print(
-                f"\nAgent: {explain_error(error)}"
-            )
+        pending = _run_turn(user_input, pending, client, settings)
 
 
 if __name__ == "__main__":
