@@ -291,7 +291,7 @@ def validate_tool_arguments(
             "message": "Tool argument validation failed.",
             "details": [
                 {
-                    "field": ".".join(
+                    "field": "<extra field>" if item["type"] == "extra_forbidden" else ".".join(
                         str(part)
                         for part in item["loc"]
                     ),

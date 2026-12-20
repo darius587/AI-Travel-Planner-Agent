@@ -1,7 +1,7 @@
 import httpx
 
 from reliability import (
-    ResponseBoundsError, bounded_chunks, cap_http_timeout, check_response_headers, remaining_time,
+    ResponseBoundsError, bounded_chunks, cap_http_timeout, check_response_headers, private_http_diagnostics, remaining_time,
     retry_request, retryable_status,
 )
 
@@ -22,6 +22,7 @@ def _retryable_provider_error(error: Exception) -> bool:
     return isinstance(error, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError))
 
 
+@private_http_diagnostics()
 def get_response(url: str, *, params: dict, timeout: float) -> httpx.Response:
     with httpx.Client(
         headers={"Accept-Encoding": "identity"},

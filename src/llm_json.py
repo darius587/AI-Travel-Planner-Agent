@@ -31,15 +31,12 @@ def ask_structured(
     check: Callable[[T], None] | None = None,
 ) -> T:
     messages = list(messages)
-    last_error = "unknown"
     for attempt in range(retries + 1):
-        raw = None
         try:
             raw = complete(messages)
         except InvalidCompletion as error:
             if error.stop_reason == "llm_response_limit":
                 raise
-            last_error = str(error)
         else:
             try:
                 if not isinstance(raw, str):
@@ -51,22 +48,20 @@ def ask_structured(
                 if attempt:
                     trace_event("recovery_succeeded", component="structured_output", attempts=attempt + 1)
                 return obj
-            except (ValueError, RecursionError) as error:
-                last_error = str(error)[:500]
+            except (ValueError, RecursionError):
+                pass
 
         if attempt < retries:
             trace_event(
                 "retry_scheduled", component="structured_output", attempt=attempt + 1,
                 error_type="invalid_structured_response", wait_ms=0,
             )
-            if isinstance(raw, str) and raw:
-                messages.append({"role": "assistant", "content": raw})
-            messages.append({
-                "role": "user",
-                "content": f"Your answer was invalid: {last_error}\nReturn corrected JSON only.",
-            })
+            messages.extend([
+                {"role": "assistant", "content": "[Invalid response omitted.]"},
+                {"role": "user", "content": "Your answer did not match the requested structure. Return corrected JSON only."},
+            ])
     trace_event(
         "recovery_exhausted", component="structured_output", attempts=retries + 1,
         error_type="invalid_structured_response", outcome="error",
     )
-    raise StructuredOutputError(f"Model failed to produce valid output: {last_error}")
+    raise StructuredOutputError("Model failed to produce valid structured output.")

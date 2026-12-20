@@ -1,12 +1,14 @@
 
 from typing import Literal
 
-from openai import OpenAI, OpenAIError
+from openai import OpenAI
 
 from pydantic import BaseModel
 
 from config import Settings, get_settings
-from llm_client import InvalidCompletion, bounded_model_http_client, explain_error, read_completion, request_completion
+from llm_client import (
+    InvalidCompletion, ModelServiceError, bounded_model_http_client, explain_error, read_completion, request_completion,
+)
 from llm_json import StructuredOutputError, ask_structured
 from parser import parse_travel_request, check_request
 from agent import run_agent, AgentState
@@ -242,10 +244,10 @@ def _run_turn(user_input: str, pending: str, client: OpenAI, settings: Settings)
             trace_event("user_cancelled", phase=phase)
             print("\nAgent: Request cancelled.")
             return ""
-        except OpenAIError as error:
+        except ModelServiceError as error:
             state.stop_reason = "llm_error"
-            state.errors.append({"tool": "llm", "error_type": type(error).__name__})
-            print(f"\nAgent: {explain_error(error)}")
+            state.errors.append({"tool": "llm", "error_type": error.error_type})
+            print(f"\nAgent: {error}")
             return pending
         except Exception as error:
             state.errors.append({"tool": "llm", "error_type": type(error).__name__})
