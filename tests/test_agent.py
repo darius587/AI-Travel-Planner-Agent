@@ -735,7 +735,8 @@ def test_agent_handles_repeated_tool_failures(
         REQUEST,
     )
 
-    assert state.status == "partial"
+    assert state.status == "failed"
+    assert state.stop_reason == "tool_failure_limit"
     assert state.tool_calls == 3
     assert len(state.errors) == 3
     assert state.places == []

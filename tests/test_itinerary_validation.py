@@ -7,7 +7,6 @@ import pytest
 import agent
 from models import TravelRequest
 from test_agent import FakeClient, REQUEST, SETTINGS, cost_arguments, make_place, make_response, make_tool_call
-from tools import places
 from tools.registry import execute_tool
 
 
@@ -24,7 +23,7 @@ END = START + timedelta(days=2)
 @pytest.fixture(autouse=True)
 def deny_live_tool_http(monkeypatch):
     http = Mock(side_effect=AssertionError("Unexpected live weather or places request"))
-    monkeypatch.setattr(places.httpx, "get", http)
+    monkeypatch.setattr("tools.provider.get_response", http)
     yield
     http.assert_not_called()
 

@@ -150,7 +150,7 @@ def test_search_places_mocked(monkeypatch):
             }
 
     monkeypatch.setattr(
-        "tools.places.httpx.get",
+        "tools.provider.get_response",
         lambda *args, **kwargs: FakeResponse(),
     )
 
@@ -248,7 +248,7 @@ def test_weather_mocked(monkeypatch):
             }
 
     monkeypatch.setattr(
-        "tools.weather.httpx.get",
+        "tools.provider.get_response",
         lambda *args, **kwargs: FakeResponse(),
     )
 

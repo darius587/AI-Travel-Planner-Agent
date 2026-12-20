@@ -19,7 +19,7 @@ from tools.registry import MAX_ARGUMENT_LENGTH, TOOL_REGISTRY, execute_tool
 @pytest.fixture(autouse=True)
 def deny_live_tool_http(monkeypatch):
     http = Mock(side_effect=AssertionError("Unexpected outbound HTTP request"))
-    monkeypatch.setattr(places.httpx, "get", http)
+    monkeypatch.setattr("tools.provider.get_response", http)
     yield http
     http.assert_not_called()
 
@@ -137,7 +137,9 @@ def test_cli_keeps_pending_request_until_clarified(monkeypatch, capsys):
     assert save_execution.call_args.kwargs["state"].request.currency == "EUR"
 
 
-@pytest.mark.parametrize("name", ["book_hotel", "Search_Places", "", "search places", None, ["search_places"]])
+@pytest.mark.parametrize(
+    "name", ["book_hotel", "make_payment", "send_email", "Search_Places", "", "search places", None, ["search_places"]],
+)
 def test_unknown_and_malformed_names_never_dispatch(name, monkeypatch):
     dispatch = Mock(side_effect=AssertionError("Unexpected tool dispatch"))
     monkeypatch.setattr(agent, "execute_tool", dispatch)
@@ -351,7 +353,7 @@ def test_untrusted_places_cannot_grant_tool_permissions_or_override_context(monk
         }}]},
     }
     http = Mock(side_effect=lambda url, **kwargs: Mock(**{"json.return_value": replies[url]}))
-    monkeypatch.setattr(places.httpx, "get", http)
+    monkeypatch.setattr("tools.provider.get_response", http)
     monkeypatch.setenv("GEOAPIFY_API_KEY", "synthetic-key")
     dispatch = Mock(wraps=execute_tool)
     monkeypatch.setattr(agent, "execute_tool", dispatch)

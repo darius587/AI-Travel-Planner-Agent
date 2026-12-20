@@ -69,7 +69,10 @@ def test_invalid_values_rejected(days, budget):
     assert request is None and question
 
 
-def test_days_derived_from_dates():
+def test_days_derived_from_dates(monkeypatch):
+    from datetime import date
+
+    monkeypatch.setattr("models.travel_today", lambda: date(2026, 12, 1))
     p = PartialRequest(destination="Rome", start_date="2026-12-01",
                        end_date="2026-12-04", budget=300)
     assert p.days == 4

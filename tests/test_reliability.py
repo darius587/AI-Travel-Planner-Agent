@@ -374,7 +374,7 @@ def test_provider_failures_are_classified_and_only_transient_ones_retry(failure,
         http = Mock(return_value=httpx.Response(200, json={"results": [None]}, request=request))
     else:
         http = Mock(return_value=httpx.Response(failure, request=request))
-    monkeypatch.setattr(places.httpx, "get", http)
+    monkeypatch.setattr("tools.provider.get_response", http)
     monkeypatch.setenv("GEOAPIFY_API_KEY", "synthetic")
 
     result = execute_tool("search_places", {"city": "Istanbul", "interests": []})
@@ -397,7 +397,7 @@ def test_retry_between_geocoding_and_forecast_obeys_shared_deadline(monkeypatch,
         return httpx.Response(503, request=request)
 
     http = Mock(side_effect=get)
-    monkeypatch.setattr(weather.httpx, "get", http)
+    monkeypatch.setattr("tools.provider.get_response", http)
     with reliability.execution_deadline(1):
         with pytest.raises(reliability.ExecutionDeadline):
             execute_tool("get_weather", {"city": "Istanbul", "start_date": today, "end_date": today})
@@ -421,7 +421,7 @@ def test_malformed_forecast_is_classified_without_transport_retry(monkeypatch, c
         },
     })
     http = Mock(return_value=response)
-    monkeypatch.setattr(weather.httpx, "get", http)
+    monkeypatch.setattr("tools.provider.get_response", http)
 
     result = execute_tool("get_weather", {"city": "Istanbul", "start_date": today, "end_date": today})
 

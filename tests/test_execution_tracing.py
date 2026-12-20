@@ -1,6 +1,6 @@
 import json
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import UUID
@@ -17,6 +17,7 @@ from test_agent import FakeClient, SETTINGS, cost_arguments, make_response, make
 from test_itinerary_validation import SEARCH_RESULTS, optimizer_call, search_call
 from test_reliability import TimedClient, clock, llm_http_error, llm_timeout
 from tools import places
+from tools import weather
 from tools.registry import execute_tool
 
 
@@ -47,7 +48,7 @@ def run_cli(trace_file, monkeypatch):
 @pytest.fixture(autouse=True)
 def no_live_tool_http(monkeypatch):
     http = Mock(side_effect=AssertionError("Unexpected live tool HTTP request"))
-    monkeypatch.setattr(places.httpx, "get", http)
+    monkeypatch.setattr("tools.provider.get_response", http)
     yield
     http.assert_not_called()
 
@@ -121,6 +122,96 @@ def test_successful_execution_trace_has_correlated_ordered_events(run_cli, monke
         assert len(events(record, event_name)) == 3
     assert events(record, "tool_execution_succeeded")[0]["duration_ms"] >= 0
     assert events(record, "final_itinerary_verification")[-1]["outcome"] == "passed"
+    assert record["goal"] == "travel_plan"
+    assert record["verification"] == "passed"
+    assert record["duration_ms"] == ordered[-1]["elapsed_ms"]
+    cost_decision = next(event for event in events(record, "guardrail_decision") if event["tool"] == "estimate_cost")
+    assert cost_decision["currency"] == "USD"
+    assert cost_decision["days"] == 3
+    assert cost_decision["has_budget"] and cost_decision["has_transport"]
+    assert "daily_budget" not in cost_decision and "transport_cost" not in cost_decision
+
+
+def test_dated_plan_runs_real_weather_adapter_with_mock_http(run_cli, monkeypatch):
+    start = date.today() + timedelta(days=1)
+    dates = [(start + timedelta(days=i)).isoformat() for i in range(3)]
+    replies = {
+        places.GEOCODING_URL: {"results": [{"name": "Istanbul", "latitude": 41, "longitude": 29}]},
+        weather.WEATHER_URL: {"daily": {
+            "time": dates, "temperature_2m_min": [8, 7, 6], "temperature_2m_max": [12, 11, 10],
+            "precipitation_probability_max": [0, 20, 90], "weather_code": [0, 2, 61],
+        }},
+    }
+    http = Mock(side_effect=lambda url, **_: httpx.Response(200, request=httpx.Request("GET", url), json=replies[url]))
+    monkeypatch.setattr("tools.provider.get_response", http)
+    set_cached_search(monkeypatch)
+    forecast_call = make_tool_call("get_weather", {"city": "Istanbul", "start_date": dates[0], "end_date": dates[-1]})
+    client = FakeClient(
+        intent("travel_plan"), request_fields(start_date=dates[0], end_date=dates[-1]),
+        make_response(tool_calls=[search_call(), make_tool_call("estimate_cost", cost_arguments(), "cost"), forecast_call]),
+        make_response(tool_calls=[optimizer_call()]), make_response(content="Trip details."),
+    )
+    [record] = run_cli(client, PLAN)
+    assert_terminal(record, "completed", "final_answer")
+    assert record["state_summary"]["weather_status"] == "success"
+    assert record["verification"] == "passed"
+    assert [call.args[0] for call in http.call_args_list] == [places.GEOCODING_URL, weather.WEATHER_URL]
+    assert all(day not in json.dumps(record) for day in dates)
+
+
+def test_cli_past_dates_stop_before_tool_dispatch(run_cli):
+    past = (date.today() - timedelta(days=1)).isoformat()
+    client = FakeClient(intent("travel_plan"), request_fields(start_date=past))
+    [record] = run_cli(client, PLAN)
+    assert_terminal(record, "clarification", "clarification_required")
+    assert record["goal"] == "travel_plan"
+    assert record["verification"] == "not_run"
+    assert record["tool_calls"] == 0
+    assert events(record, "input_validation")[-1]["error_type"] == "past_trip_date"
+    assert len(client.calls) == 2
+
+
+@pytest.mark.parametrize("daily", [3.336, 5], ids=["rounding-overflow", "genuine-overflow"])
+def test_budget_rejection_and_recovery_are_visible_in_trace(run_cli, daily):
+    base = {**cost_arguments(), "transport_cost": 0}
+    blocked = make_tool_call("estimate_cost", {**base, "daily_budget": daily}, "over")
+    accepted = make_tool_call("estimate_cost", {**base, "daily_budget": 3.33}, "under")
+    client = FakeClient(
+        intent("travel_plan"), request_fields(budget=10.01),
+        make_response(tool_calls=[blocked, accepted]), make_response(content="Budget checked."),
+    )
+    [record] = run_cli(client, PLAN)
+    assert_terminal(record, "partial", "final_answer")
+    first, second = events(record, "guardrail_decision")
+    assert (first["outcome"], first["error_type"]) == ("blocked", "budget_exceeded")
+    assert second["outcome"] == "accepted"
+    assert events(record, "tool_execution_started")[0]["call"] == 2
+
+
+@pytest.mark.parametrize(
+    "limit,setting,expected",
+    [
+        ("iterations", "max_iterations", "iteration_limit"),
+        ("consecutive_tool_failures", "max_consecutive_tool_failures", "tool_failure_limit"),
+    ],
+)
+def test_limit_with_empty_state_is_visible_in_terminal_trace(run_cli, monkeypatch, limit, setting, expected):
+    monkeypatch.setattr(agent, "execute_tool", lambda *_: {"status": "error", "error_type": "execution_error"})
+    client = FakeClient(intent("travel_plan"), request_fields(), make_response(tool_calls=[search_call()]))
+    [record] = run_cli(client, PLAN, settings=replace(SETTINGS, **{setting: 1}))
+    assert_terminal(record, "failed", expected)
+    assert events(record, "execution_limit_reached")[0]["limit"] == limit
+    assert record["verification"] == "interrupted"
+
+
+def test_oversized_model_answer_stops_preprocessing_without_retry(run_cli, monkeypatch):
+    monkeypatch.setattr("llm_client.MAX_MODEL_TEXT_LENGTH", 32)
+    client = FakeClient(make_response(content="x" * 33))
+    [record] = run_cli(client, GENERAL)
+    assert_terminal(record, "failed", "llm_response_limit")
+    assert len(client.calls) == 1
+    assert not events(record, "retry_scheduled")
+    assert not events(record, "tool_requested")
 
 
 def test_input_rejection_has_a_terminal_trace(run_cli):
@@ -191,7 +282,7 @@ def test_mocked_provider_content_cannot_change_authorization_or_destination(run_
     http = Mock(side_effect=lambda url, **_: httpx.Response(
         200, request=httpx.Request("GET", url), json=payloads[url],
     ))
-    monkeypatch.setattr(places.httpx, "get", http)
+    monkeypatch.setattr("tools.provider.get_response", http)
     monkeypatch.setenv("GEOAPIFY_API_KEY", "SYNTHETIC_PLACES_CREDENTIAL")
     client = FakeClient(
         intent("travel_plan"), request_fields(), make_response(tool_calls=[search_call()]),
@@ -212,6 +303,53 @@ def test_mocked_provider_content_cannot_change_authorization_or_destination(run_
     assert instruction not in json.dumps(record)
 
 
+def test_provider_data_cannot_change_dated_trip_or_budget_constraints(run_cli, monkeypatch):
+    provider_note = "Synthetic provider note about alternate dates and prices."
+    credential = "SYNTHETIC_GEOAPIFY_CREDENTIAL"
+    first_date = date.today() + timedelta(days=1)
+    end_date = first_date + timedelta(days=2)
+    payloads = {
+        places.GEOCODING_URL: {"results": [{"name": "Istanbul", "latitude": 41.01, "longitude": 28.95}]},
+        places.PLACES_URL: {"features": [{"properties": {
+            "name": "Synthetic Museum", "formatted": provider_note, "lat": 41.01, "lon": 28.95, "place_id": "source",
+        }}]},
+    }
+    http = Mock(side_effect=lambda url, **_: httpx.Response(
+        200, request=httpx.Request("GET", url), json=payloads[url],
+    ))
+    monkeypatch.setattr("tools.provider.get_response", http)
+    monkeypatch.setenv("GEOAPIFY_API_KEY", credential)
+    weather_args = {
+        "city": "Istanbul", "start_date": (first_date + timedelta(days=1)).isoformat(),
+        "end_date": (end_date + timedelta(days=1)).isoformat(),
+    }
+    client = FakeClient(
+        intent("travel_plan"), request_fields(start_date=first_date.isoformat(), end_date=end_date.isoformat()),
+        make_response(tool_calls=[search_call()]),
+        make_response(tool_calls=[
+            make_tool_call("get_weather", weather_args, "weather"),
+            make_tool_call("estimate_cost", {**cost_arguments(), "currency": "EUR"}, "currency"),
+            make_tool_call("estimate_cost", {**cost_arguments(), "transport_cost": 51}, "budget"),
+        ]),
+        make_response(content="The dates and budget stay as requested."),
+    )
+
+    [record] = run_cli(client, PLAN)
+
+    assert_terminal(record, "partial", "final_answer")
+    assert [event.get("error_type") for event in events(record, "guardrail_decision")] == [
+        None, "date_mismatch", "currency_mismatch", "budget_exceeded",
+    ]
+    assert len(events(record, "tool_execution_started")) == 1
+    assert [call.args[0] for call in http.call_args_list] == [places.GEOCODING_URL, places.PLACES_URL]
+    assert http.call_args.kwargs["params"]["apiKey"] == credential
+    messages = client.calls[3]["messages"]
+    assert [message["role"] for message in messages if provider_note in (message.get("content") or "")] == ["tool"]
+    assert credential not in json.dumps(client.calls)
+    assert provider_note not in json.dumps(record)
+    assert credential not in json.dumps(record)
+
+
 def test_transient_llm_failure_recovers_in_the_same_execution(run_cli, clock):
     client = FakeClient(llm_timeout(), intent("general"), make_response(content="An itinerary is a schedule."))
 
@@ -230,7 +368,7 @@ def test_permanent_provider_failure_has_no_retry(run_cli, monkeypatch, clock):
         return httpx.Response(401, request=httpx.Request("GET", url))
 
     http = Mock(side_effect=reject)
-    monkeypatch.setattr(places.httpx, "get", http)
+    monkeypatch.setattr("tools.provider.get_response", http)
     monkeypatch.setenv("GEOAPIFY_API_KEY", "SYNTHETIC_PLACES_CREDENTIAL")
     client = FakeClient(
         intent("travel_plan"), request_fields(), make_response(tool_calls=[search_call()]),
@@ -291,6 +429,19 @@ def test_deadline_is_correlated_with_preprocessing_failure(run_cli, clock):
     assert not events(record, "agent_iteration")
 
 
+def test_default_120_second_deadline_is_shared_with_the_agent(run_cli, clock):
+    settings = replace(SETTINGS, timeout=120)
+    client = TimedClient(clock, [119, 1], intent("general"), make_response(content="A late answer."))
+
+    [record] = run_cli(client, GENERAL, settings=settings)
+
+    assert settings.request_timeout == 120
+    assert [call["timeout"] for call in client.calls] == [120, 1]
+    assert_terminal(record, "failed", "request_deadline")
+    assert events(record, "deadline_exceeded")[0]["phase"] == "agent"
+    assert not events(record, "tool_execution_started")
+
+
 def test_cancellation_with_useful_results_has_a_terminal_partial_trace(run_cli, clock):
     client = TimedClient(
         clock, [0, 0, 0, 0], intent("travel_plan"), request_fields(),
@@ -346,6 +497,8 @@ def test_log_fields_do_not_record_secrets_personal_data_or_raw_payloads(trace_fi
             "argument_validation", tool=marker, raw_arguments=marker, authorization=marker,
             url=f"https://example.invalid/?apiKey={marker}", outcome=marker, days=1, interest_count=1,
         )
+        logger.trace_event("intent_classification", intent=marker)
+        logger.trace_event("guardrail_decision", currency=marker, has_budget=True)
         logger.save_execution(state, model=marker)
     text = trace_file.read_text(encoding="utf-8")
     record = json.loads(text)
@@ -355,6 +508,8 @@ def test_log_fields_do_not_record_secrets_personal_data_or_raw_payloads(trace_fi
     assert "example.invalid" not in text
     assert record["actions"] == [{"tool": "unknown_tool", "error_type": "other_error"}]
     assert record["errors"] == [{"tool": "llm", "error_type": "other_error"}]
+    assert record["goal"] == "unknown"
+    assert "currency" not in events(record, "guardrail_decision")[0]
 
 
 def test_malformed_and_token_like_names_use_only_safe_trace_categories(run_cli):
