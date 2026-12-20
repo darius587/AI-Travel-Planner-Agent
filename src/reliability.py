@@ -1,3 +1,4 @@
+import logging
 import math
 import time
 from collections.abc import Callable, Iterator
@@ -12,6 +13,30 @@ from execution_logger import trace_event
 T = TypeVar("T")
 MAX_RETRY_WAIT = 5.0
 _deadline: ContextVar[float | None] = ContextVar("request_deadline", default=None)
+_http_diagnostics_private: ContextVar[bool] = ContextVar("http_diagnostics_private", default=False)
+
+
+def _allow_http_diagnostic(_record: logging.LogRecord) -> bool:
+    return not _http_diagnostics_private.get()
+
+
+# Filters on parent loggers do not apply to records emitted by their children.
+# Register the emitters used by the pinned synchronous HTTP transports and SDK.
+for _logger_name in ("httpx", "httpx2", "openai", "openai._base_client", "openai._response", "openai._legacy_response"):
+    logging.getLogger(_logger_name).addFilter(_allow_http_diagnostic)
+for _package in ("httpcore", "httpcore2"):
+    for _module in ("connection", "http11", "http2", "proxy", "socks"):
+        logging.getLogger(f"{_package}.{_module}").addFilter(_allow_http_diagnostic)
+
+
+@contextmanager
+def private_http_diagnostics() -> Iterator[None]:
+    """Suppress raw SDK and wire diagnostics in the current request context."""
+    token = _http_diagnostics_private.set(True)
+    try:
+        yield
+    finally:
+        _http_diagnostics_private.reset(token)
 
 
 class ExecutionDeadline(Exception):

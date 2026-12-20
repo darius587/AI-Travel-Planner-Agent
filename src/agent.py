@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from time import monotonic
 
-from openai import OpenAI, OpenAIError
+from openai import OpenAI
 from pydantic import ValidationError
 
 from config import DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_TOOL_CALLS, Settings
@@ -15,7 +15,7 @@ from itinerary_validation import (
     ItineraryVerificationError, TripReview, display_name, render_trip_details,
     review_trip, validate_cost, validate_forecast, validate_itinerary,
 )
-from llm_client import InvalidCompletion, explain_error, read_completion, request_completion
+from llm_client import InvalidCompletion, ModelServiceError, read_completion, request_completion
 from models import TravelRequest
 from reliability import ExecutionDeadline, execution_deadline, remaining_time
 from tools.cost import round_money, rounded_cost_inputs
@@ -629,12 +629,12 @@ def _run_agent(
             state.errors.append({"tool": "llm", "error_type": error.stop_reason})
             return _stop_after_failure(state, error.stop_reason, str(error))
 
-        except OpenAIError as exc:
+        except ModelServiceError as error:
             state.errors.append({
                 "tool": "llm",
-                "error_type": type(exc).__name__,
+                "error_type": error.error_type,
             })
-            return _stop_after_failure(state, "llm_error", explain_error(exc))
+            return _stop_after_failure(state, "llm_error", str(error))
 
         if not tool_calls:
             answer = content or ""

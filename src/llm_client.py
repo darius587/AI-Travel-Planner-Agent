@@ -14,7 +14,8 @@ from openai import (
 from config import Settings
 from execution_logger import trace_event
 from reliability import (
-    ResponseBoundsError, bounded_chunks, cap_http_timeout, check_response_headers, retry_request, retryable_status,
+    ResponseBoundsError, bounded_chunks, cap_http_timeout, check_response_headers, private_http_diagnostics,
+    retry_request, retryable_status,
 )
 from tools.registry import MAX_ARGUMENT_LENGTH
 
@@ -30,6 +31,12 @@ class InvalidCompletion(Exception):
         super().__init__(message)
         self.stop_reason = stop_reason
         trace_event("llm_response", outcome="rejected", error_type=stop_reason)
+
+
+class ModelServiceError(Exception):
+    def __init__(self, error: OpenAIError):
+        super().__init__(explain_error(error))
+        self.error_type = type(error).__name__
 
 
 class _BoundedModelStream(httpx2.SyncByteStream):
@@ -72,6 +79,7 @@ def _retryable_llm_error(error: Exception) -> bool:
     )
 
 
+@private_http_diagnostics()
 def request_completion(client: OpenAI, settings: Settings, **options):
     if isinstance(client, OpenAI) and client.max_retries:
         client = client.with_options(max_retries=0)
@@ -87,7 +95,7 @@ def request_completion(client: OpenAI, settings: Settings, **options):
         )
     except OpenAIError as error:
         trace_event("llm_response", outcome="error", error_type=type(error).__name__)
-        raise
+        raise ModelServiceError(error) from None
     except (JSONDecodeError, RecursionError):
         raise InvalidCompletion("invalid_llm_response", "The model returned a malformed response.") from None
 

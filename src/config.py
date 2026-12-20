@@ -1,5 +1,5 @@
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from dotenv import load_dotenv
 
@@ -12,9 +12,9 @@ DEFAULT_REQUEST_TIMEOUT = 120.0
 
 @dataclass(frozen=True)
 class Settings:
-    api_key: str
+    api_key: str = field(repr=False)
     model: str
-    base_url: str
+    base_url: str = field(repr=False)
     timeout: float
     max_retries: int
     request_timeout: float = DEFAULT_REQUEST_TIMEOUT

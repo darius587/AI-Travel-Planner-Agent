@@ -28,7 +28,7 @@ The application is designed for:
 
 ## Selected Difficulty
 
-**A — Advanced**
+A — Advanced
 
 The project will implement an autonomous LLM-powered agent with:
 
