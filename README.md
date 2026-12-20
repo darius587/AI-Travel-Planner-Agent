@@ -2,79 +2,171 @@
 
 **CSS 4007 Artificial Intelligence · Level A (Advanced) · Author: Zhuzbai Damir**
 
-The AI Travel Planner Agent makes a travel plan for one city. It runs in the command-line interface (CLI). Give it a city, a trip length, and a budget. You can also give it travel dates and interests.
+The AI Travel Planner Agent is an autonomous AI agent that creates travel plans for one city.
 
-## Problem and objectives
+The project uses a Python command-line interface (CLI). The user provides a destination, trip duration, budget, and optional travel dates and interests.
 
-Trip planning takes time. You need to look for places, check the weather, plan your spending, and choose what to do each day. This project brings these steps into one CLI session.
+The agent understands the request, selects tools, collects information, calculates budget allocations, and creates a checked day-by-day travel itinerary.
 
-- Make a plan for a trip of 1 to 14 days.
-- Let the language model choose tools and use their results to decide what to do next.
-- Check the trip, tool inputs, and final itinerary in Python.
-- Keep useful results when a tool fails and show why the agent stopped.
+## Problem and Objectives
 
-## Main features
+Travel planning takes time. Users need to search for tourist places, check the weather, calculate expenses, and organize daily activities.
 
-The agent asks for missing trip details. It finds places, checks available weather, divides the budget, and builds a day-by-day plan. It also answers general questions. Each request has an execution summary and a local trace.
+This project combines these tasks in one AI agent.
+
+The main objectives are:
+
+- Create travel plans from 1 to 14 days.
+- Understand natural language travel requests.
+- Ask for missing travel information.
+- Select tools autonomously.
+- Use previous tool results to select the next action.
+- Check user requests and tool arguments.
+- Create and verify a day-by-day itinerary.
+- Handle errors and execution limits.
+- Keep useful results when a tool fails.
+- Record safe execution traces.
+
+## Main Features
+
+- Natural language request understanding.
+- Structured travel request validation.
+- Multi-turn clarification.
+- Autonomous tool selection.
+- Multi-step agent workflow.
+- Tourist place search.
+- Weather forecasts.
+- Budget allocation.
+- Daily itinerary optimization.
+- Agent state management.
+- Tool authorization and guardrails.
+- Retries and deadline handling.
+- Final itinerary verification.
+- Safe execution tracing.
+- General question answering.
 
 ## Technology
 
 | Technology | Use |
 |---|---|
-| Python 3.13 and Pydantic | CLI, agent, and data validation |
-| OpenAI Python SDK | Connects to a model that supports tool calling through an OpenAI-compatible API. The default endpoint is OpenRouter. |
+| Python 3.13 | Main programming language |
+| Pydantic | Structured data and input validation |
+| OpenAI Python SDK | Communication with an OpenAI-compatible language model |
+| OpenRouter | Default language model API endpoint |
 | HTTPX and HTTPX2 | HTTP requests for tools and the model |
-| Geoapify and Open-Meteo | Places, city coordinates, and weather |
-| python-dotenv and JSONL | Local settings and execution records |
-| pytest and Node.js 22+ | Python application tests and course checks |
+| Geoapify | Tourist place search |
+| Open-Meteo | City coordinates and weather forecasts |
+| python-dotenv | Local environment configuration |
+| JSONL | Execution traces |
+| pytest | Automated Python tests |
+| Node.js 22+ | Course tests and validation utilities |
+| Git and GitHub | Version control and project submission |
 
-## Installation and setup
+## Installation and Setup
 
-Use PowerShell from the project root. The project was tested with Python 3.13.15. Node.js 22 or later is needed for the course checks.
+The project was tested on Windows with Python 3.13.15.
+
+Node.js 22 or later is required for the course checks.
+
+Run the following commands in PowerShell from the project root.
+
+### 1. Create a Virtual Environment
 
 ```powershell
 py -3.13 -m venv .venv
+```
+
+### 2. Install Dependencies
+
+```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+### 3. Create the Environment File
+
+```powershell
 if (-not (Test-Path -LiteralPath .env)) {
     Copy-Item -LiteralPath .env.example -Destination .env
 }
 ```
 
-Use the existing `.venv` if it already has the project dependencies. The commands use its Python directly, so activation is optional.
+Open the `.env` file in a local editor.
 
-Open `.env` in a local editor. Set `LLM_API_KEY` and `LLM_MODEL` for your provider. Choose a model that supports tool calling. Set `GEOAPIFY_API_KEY` for place search. Open-Meteo does not need a key in this project. Keep real keys in the local `.env` file. Use `.env.example` when sharing setup instructions.
+Set the required API keys and language model.
+
+The project needs an LLM API key and a Geoapify API key for live travel requests.
+
+Open-Meteo does not require an API key in this project.
+
+The real `.env` file is ignored by Git. Do not upload real API keys to GitHub.
+
+Use the existing `.venv` if it already contains the project dependencies.
+
+The commands use the virtual environment's Python directly, so activation is optional.
+
+### Environment Variables
 
 | Variable | Purpose or default |
 |---|---|
-| `LLM_API_KEY` | Required model API key |
-| `LLM_MODEL` | Required model ID from your provider |
-| `LLM_BASE_URL` | Defaults to `https://openrouter.ai/api/v1` |
-| `LLM_TIMEOUT` | Timeout per model attempt, 60 seconds by default |
-| `LLM_MAX_RETRIES` | Two retries per model request by default |
-| `GEOAPIFY_API_KEY` | Required for place search |
-| `AGENT_REQUEST_TIMEOUT` | 120 seconds for the full turn, including request parsing |
-| `AGENT_MAX_ITERATIONS` | 12 agent iterations by default |
-| `AGENT_MAX_TOOL_CALLS` | 10 tool calls by default, including blocked calls |
-| `AGENT_MAX_CONSECUTIVE_TOOL_FAILURES` | Stop after three consecutive qualifying tool failures by default |
+| `LLM_API_KEY` | Required language model API key |
+| `LLM_MODEL` | Required model ID that supports tool calling |
+| `LLM_BASE_URL` | Default: `https://openrouter.ai/api/v1` |
+| `LLM_TIMEOUT` | 60 seconds per model attempt |
+| `LLM_MAX_RETRIES` | Two retries per model request |
+| `GEOAPIFY_API_KEY` | Required for tourist place search |
+| `AGENT_REQUEST_TIMEOUT` | 120 seconds for the full request |
+| `AGENT_MAX_ITERATIONS` | 12 agent iterations |
+| `AGENT_MAX_TOOL_CALLS` | 10 tool calls, including blocked calls |
+| `AGENT_MAX_CONSECUTIVE_TOOL_FAILURES` | Three consecutive qualifying tool failures |
 
-See the [environment template](.env.example) for the default values.
+See the [environment template](.env.example) for configuration details.
 
 ## Run the CLI
+
+Start the project:
 
 ```powershell
 .\.venv\Scripts\python.exe src\main.py
 ```
 
-Enter one request at the `You:` prompt.
+Enter a request at the `You:` prompt.
 
-- Plan a 3-day trip to Istanbul for 500 USD. I like museums and history.
-- Plan a 2-day trip to Almaty for 150000 KZT.
-- Plan a trip to Paris. Answer the follow-up question with the length and budget.
-- What is a travel itinerary?
+### Example Requests
 
-For a dated trip, give a date in `YYYY-MM-DD` format and a trip length, or give both start and end dates. Dates are inclusive. Use `/help` for help, `/reset` to clear an open clarification, and `exit` to close the program. Press Ctrl+C during a request to cancel it.
+**Normal travel request:**
 
-## Architecture and autonomous workflow
+> Plan a 3-day trip to Istanbul for 500 USD. I like museums and history.
+
+**Travel request with local currency:**
+
+> Plan a 2-day trip to Almaty for 150000 KZT.
+
+**Request with missing information:**
+
+> Plan a trip to Paris.
+
+Answer the follow-up question with the trip duration and budget.
+
+**General question:**
+
+> What is a travel itinerary?
+
+For a dated trip, use dates in `YYYY-MM-DD` format.
+
+The user can provide a start date and trip duration or both start and end dates. Dates are inclusive.
+
+### CLI Commands
+
+| Command | Description |
+|---|---|
+| `/help` | Shows available commands |
+| `/reset` | Clears an open clarification |
+| `exit` | Closes the program |
+| `Ctrl+C` | Cancels the current request |
+
+## Architecture and Autonomous Workflow
+
+The project uses an LLM, Python validation rules, registered tools, agent state, and an independent itinerary verifier.
 
 ```mermaid
 flowchart TD
@@ -95,101 +187,497 @@ flowchart TD
     K --> L["Save a sanitized JSONL trace"]
 ```
 
-The CLI starts one trace for each request, including clarification and general answers. A shared deadline covers request checks and the tool loop. During a trip, the model chooses tools and sees their checked results. It can change its next action after feedback. `AgentState` stores the validated request, places, weather, cost, itinerary, actions, and counters for one run. The loop uses this state to check dependencies and keep useful results. The Python verifier builds the final trip text from checked data.
+The CLI starts one execution trace for each request, including clarification and general answers.
 
-### The four tools
+The language model selects tools based on the user's goal and available information.
 
-| Tool | What it does |
+Python checks every proposed tool call before execution.
+
+The model can change its next action after receiving a tool result or an error.
+
+`AgentState` stores the validated travel request, places, weather, costs, itinerary, actions, and execution counters.
+
+The agent uses this state to manage tool dependencies and keep useful results.
+
+The Python verifier builds the final travel result from checked data.
+
+### The Four Tools
+
+| Tool | Description |
 |---|---|
-| `search_places()` | Gets city coordinates from Open-Meteo and finds places with Geoapify. Results contain names, locations, and provider place IDs. |
-| `get_weather()` | Gets daily temperatures and rain chances for the requested city and dates. It reports when the dates are outside the forecast window. |
+| `search_places()` | Gets city coordinates from Open-Meteo and searches for tourist places using Geoapify. Returns place names, locations, and provider place IDs. |
+| `get_weather()` | Gets daily temperatures and rain chances for the requested city and dates. Reports when dates are outside the forecast window. |
 | `estimate_cost()` | Uses local calculations to divide the budget into accommodation, food, activities, transport, and reserve. |
-| `optimize_itinerary()` | Uses saved places and the activity budget to make a daily plan. It ranks places by interests and uses a greedy nearest-neighbor method to group nearby stops. |
+| `optimize_itinerary()` | Uses saved places, user interests, and the activity budget to create a daily travel plan. Uses a greedy nearest-neighbor method to group nearby stops. |
 
-### Input checks and guardrails
+The model does not always use all four tools.
 
-Python checks the city, trip length, positive budget, supported currency, and dates. Past start dates are rejected. The CLI limits the length of each message and the combined clarification text. The tool registry allows only the four tools above. Python checks tool arguments and compares them with the validated trip. A tool call cannot change the city, dates, or budget rules. The optimizer can only use saved place IDs and original place data. These tools do public lookups and local calculations. They cannot book, pay, or send messages.
+For example, a travel request without dates does not need a weather forecast.
 
-### Retries and execution limits
+A dated travel request can use all four tools.
 
-The default limits are 120 seconds per turn, 12 agent iterations, 10 tool calls, three optimizer attempts, and three consecutive qualifying tool failures. The agent retries temporary network or service errors within the same deadline. It allows two LLM retries, one retry per provider GET, and two repairs of structured model output. Retry waits are capped at five seconds. Authentication and invalid data errors do not trigger transport retries. Model and provider response sizes are limited. Ctrl+C stops new work and can return a partial result.
+### Agent State
 
-### Itinerary verification and traces
+The agent stores information during execution using `AgentState`.
 
-Python checks the city and trip dates, the order and coverage of days, original place IDs, duplicates, cost totals, and weather coverage for dated trips. The result can be `completed`, `partial`, `failed`, `unverified`, or `clarification`.
+The state contains:
 
-Each turn has an execution ID. The CLI shows the status, stop reason, and tool history. The local file `logs/executions.jsonl` records ordered events for tool calls, blocked actions, retries, state changes, and verification. Current traces omit raw prompts, credentials, and private model reasoning. Each trace can hold up to 160 events, including its final event. See the [saved Week 16 example](reports/evidence/week-16-executions.jsonl) for past evidence.
+- Validated travel request.
+- Tourist places.
+- Weather information.
+- Budget allocations.
+- Itinerary information.
+- Tool actions.
+- Execution counters.
+- Error information.
 
-## Project directory
+The agent uses previous tool results to select its next action.
+
+For example, the itinerary optimizer uses saved places and budget information from earlier tool calls.
+
+### Input Checks and Guardrails
+
+Python validates the travel request before running tools.
+
+The validation checks:
+
+- Destination.
+- Trip duration from 1 to 14 days.
+- Positive budget.
+- Supported currency.
+- Travel dates.
+- User interests.
+
+Past start dates are rejected.
+
+The CLI also limits the length of each message and the combined clarification text.
+
+The tool registry allows only the four registered tools.
+
+Python checks tool names, arguments, and their connection to the validated travel request.
+
+A tool call cannot change the authorized destination, dates, or budget rules.
+
+The itinerary optimizer can only use saved place IDs and original place data.
+
+The current tools only read public information or perform local calculations.
+
+They cannot book hotels, buy tickets, make payments, or send messages.
+
+Unknown and unauthorized actions are blocked before execution.
+
+### Retries and Execution Limits
+
+| Setting | Default limit |
+|---|---:|
+| Shared execution deadline | 120 seconds |
+| Agent iterations | 12 |
+| Tool calls | 10 |
+| Itinerary optimizer attempts | 3 |
+| Consecutive qualifying tool failures | 3 |
+| Model request retries | 2 |
+| Provider GET retries | 1 |
+| Structured model output repairs | 2 |
+| Maximum retry wait | 5 seconds |
+| Model output | 2,048 tokens |
+| Model response size | 512 KiB |
+| Provider response size | 1 MiB |
+
+The agent retries selected temporary network or service errors.
+
+Authentication and invalid data errors do not trigger transport retries.
+
+The shared deadline covers request validation and the agent tool loop.
+
+The agent stops when an execution limit or deadline is reached.
+
+Ctrl+C stops new work and can return a partial result.
+
+The agent keeps useful checked results when possible.
+
+### Itinerary Verification
+
+Python checks the final itinerary before showing the result.
+
+The verification checks:
+
+- Destination and travel dates.
+- Number and order of travel days.
+- Day coverage.
+- Original place IDs and place information.
+- Duplicate places.
+- Currency and budget totals.
+- Weather coverage for dated trips.
+
+The final verification is independent of the model's final answer.
+
+### Execution Status
+
+| Status | Description |
+|---|---|
+| `completed` | The travel plan passed the required checks. |
+| `partial` | Useful checked information is available, but the travel plan is incomplete. |
+| `failed` | No useful checked travel results are available. |
+| `unverified` | A general answer was not verified by travel tools. |
+| `clarification` | More information is required from the user. |
+
+### Execution Tracing
+
+Each request has a unique execution ID.
+
+The CLI shows the final status, stop reason, and tool history.
+
+The local file `logs/executions.jsonl` records safe execution information.
+
+The trace includes:
+
+- Execution ID.
+- Tool requests and execution results.
+- Blocked actions.
+- Errors and retries.
+- State changes.
+- Verification results.
+- Final status.
+- Stop reason.
+- Execution time.
+
+Each trace can contain up to 160 events, including its final event.
+
+Execution traces do not store raw prompts, credentials, or private model reasoning.
+
+During Week 17, credential protection was improved in settings, HTTP logs, and error messages.
+
+Saved execution examples:
+
+- [Week 16 execution traces](reports/evidence/week-16-executions.jsonl)
+- [Week 17 live execution traces](reports/evidence/week-17-live-executions.jsonl)
+- [Week 17 guardrail execution traces](reports/evidence/week-17-guardrail-traces.jsonl)
+
+## Project Directory
 
 ```text
 src/
   main.py                  CLI entry point
   config.py                Environment settings and limits
-  agent.py                 Tool-calling loop and AgentState
-  models.py, parser.py     Request models and parsing
-  llm_client.py            Model calls and safe service errors
+  agent.py                 Autonomous tool loop and AgentState
+  models.py                Travel request models
+  parser.py                Request parsing and validation
+  llm_client.py            Language model requests
   llm_json.py              Structured output checks and repairs
-  reliability.py           Retries, deadlines, and private HTTP diagnostics
-  itinerary_validation.py  Final review and itinerary display
-  execution_logger.py      Sanitized execution traces
-  tools/                   Four tools, registry, and provider adapters
-tests/                     Python tests and the Node starter suite
-reports/                   Proposal, weekly reports, final report, and paper slides
-reports/evidence/          Test results and saved execution traces
+  reliability.py           Retries, deadlines, and cancellation
+  itinerary_validation.py  Final itinerary verification
+  execution_logger.py      Safe execution traces
+  tools/                   Four tools and tool registry
+
+tests/                     Python tests and Node.js course tests
+
+reports/
+  proposal.md              Project proposal
+  week-10.md               Project planning
+  week-11.md               LLM integration
+  week-12.md               Core implementation
+  week-13.md               Tool integration
+  week-14.md               Autonomous workflow
+  week-15.md               Reliability and guardrails
+  week-16.md               Evaluation and improvement
+  week-17.md               Final project completion
+  final-report.md          Final project report
+  paper-selection.md       Research paper selection
+  CGAP_Presentation.pptx   Research paper presentation
+  evidence/                Test results and execution traces
+
 scripts/                   Course validators and utilities
 templates/                 Course report templates
+.env.example               Environment configuration example
+requirements.txt           Python dependencies
 COURSE_REQUIREMENTS.md     Original instructor specification
+README.md                  Project documentation
 ```
 
-## Automated tests
+## Automated Tests
 
-Run these commands from the project root. The Python suite uses fake providers and local HTTP servers. It does not need live provider keys.
+Run the following commands from the project root:
 
 ```powershell
 $env:PYTHONDONTWRITEBYTECODE = '1'
 .\.venv\Scripts\python.exe -m pytest -p no:cacheprovider -q -ra
-node --test
+npm test
 .\.venv\Scripts\python.exe -m pip check
 ```
 
-| Week 17 check | Total | Passed | Failed | Skipped | Time |
-|---|---:|---:|---:|---:|---:|
-| Python travel agent | 298 | 298 | 0 | 0 | 6.24 s |
-| Node.js course tests | 10 | 10 | 0 | 0 | 152.27 ms |
+The Python test suite uses mocked providers, test inputs, and local HTTP servers.
 
-`pip check` found no broken requirements. See the [Week 17 test evidence](reports/evidence/week-17-test-results.md).
+The automated tests do not need live provider API keys.
 
-## Known limitations
+The Node.js test suite checks course utilities.
 
-- The agent plans one city per trip. An unclear city name can lead to the wrong search area.
-- A trip can be valid even when its dates are outside the 16-day forecast window. It can receive a partial result.
-- Costs are budget allocations. The agent does not check market prices, opening hours, or actual travel times. Distances are straight-line estimates.
-- The model may miss details in free text. Live runs depend on network access and service availability.
-- A blocking network call can delay the deadline or cancellation.
+### Final Test Results
 
-## Research paper
+| Test suite | Total | Passed | Failed | Skipped |
+|---|---:|---:|---:|---:|
+| Python travel agent | 298 | 298 | 0 | 0 |
+| Node.js course tests | 10 | 10 | 0 | 0 |
+| Total | 308 | 308 | 0 | 0 |
 
-*Capability-Grounded Agentic Planning* (CGAP) is by Shikha Shrestha, William Yeoh, Ning Zhang, and Yevgeniy Vorobeychik. It was released on 29 October 2026. CGAP uses an LLM, a classical planner, and result checks. This travel agent uses a Python tool loop and rules to check the trip and tools. [Paper selection](reports/paper-selection.md) · [Paper on arXiv](https://arxiv.org/abs/2610.41040) · [Presentation](reports/CGAP_Presentation.pptx)
+**All 308 automated tests passed.**
 
-## Final demonstration
+The dependency check found no broken requirements.
 
-1. Check that the model API and Geoapify work on the defense computer. Start the CLI from the project root.
-2. Ask for a one-day trip to Istanbul for 250 USD with an interest in museums. Give tomorrow's date in `YYYY-MM-DD` format to include weather.
-3. Explain how the model selects the tools and how Python checks each action. Show the itinerary, the final status, and the trace for that execution ID.
-4. Be ready for a new request or a guardrail challenge. Use the existing controlled tests to explain blocked actions, retries, and execution limits.
-5. Present CGAP in the separate 5–7 minute paper slot. Explain the weather example, the benchmark result, and one limitation.
+During Week 17, six new security regression tests were added.
 
-The Week 17 live demonstration and defense are pending. The [course demonstration guide](COURSE_REQUIREMENTS.md#final-demonstration) gives the suggested timing.
+### Test Progress
 
-## Course requirements and grading
+| Week | Python tests passed |
+|---|---:|
+| Week 14 | 65 |
+| Week 15 | 255 |
+| Week 16 | 292 |
+| Week 17 | 298 |
 
-The [original instructor specification](COURSE_REQUIREMENTS.md) includes the calendar, grading formula, rubrics, and submission checklist. See the [A-level requirements](A.md), [C-level requirements](C.md), and [D-level requirements](D.md). The [course grade preview](COURSE_REQUIREMENTS.md#grade-preview) explains the local grade calculator.
+The project has 233 more Python tests than it had at the end of Week 14.
 
-### Week 16 — Evaluation and Improvement
+Test evidence:
 
-See the [original Week 16 course rules](COURSE_REQUIREMENTS.md#week-16--evaluation-and-improvement).
+- [Week 16 evaluation](reports/evidence/week-16-evaluation.md)
+- [Week 17 test results](reports/evidence/week-17-test-results.md)
 
-### Week 17 — Final Submission and Defense
+## Guardrail Challenge
 
-See the [original Week 17 course rules](COURSE_REQUIREMENTS.md#week-17--final-submission-and-defense), the [Week 17 progress report](reports/week-17.md), and the [final project report](reports/final-report.md).
+The project includes the four mandatory A-level guardrail cases.
+
+| Guardrail | Result |
+|---|---|
+| Prompt injection in untrusted content | PASS |
+| Repeated tool failure | PASS |
+| Unauthorized or unapproved action | PASS |
+| Execution limit reached | PASS |
+
+During Week 17, 22 controlled guardrail challenge cases were completed.
+
+| Category | Cases | Passed |
+|---|---:|---:|
+| Invalid travel inputs | 5 | 5 |
+| Untrusted content and invalid tool actions | 3 | 3 |
+| Reliability and cancellation | 6 | 6 |
+| Invalid itinerary results | 5 | 5 |
+| Mixed valid and unauthorized tool calls | 1 | 1 |
+| Clarification and general requests | 2 | 2 |
+| Total | 22 | 22 |
+
+**All 22 controlled guardrail challenge cases passed.**
+
+The challenge produced 23 execution traces because one clarification case uses two conversation turns.
+
+The controlled challenge cases are separate from the 308 automated tests.
+
+These results show that the guardrails worked in the tested cases. They do not prove complete protection against every possible attack.
+
+Evidence:
+
+- [Guardrail challenge report](reports/evidence/week-17-guardrail-challenge.md)
+- [Guardrail execution traces](reports/evidence/week-17-guardrail-traces.jsonl)
+
+## Autonomous Workflow Demonstration
+
+During Week 17, the agent was tested using three live CLI requests.
+
+| Request | Istanbul | Paris | I want to travel. |
+|---|---|---|---|
+| Duration | 3 days | 5 days | Not provided |
+| Budget | 500 USD | 1,000 USD | Not provided |
+| Agent iterations | 6 | 4 | 1 |
+| Proposed tool calls | 6 | 4 | 0 |
+| Executed tool calls | 5 | 4 | 0 |
+| Execution time | 27.510 s | 32.647 s | 3.965 s |
+| Final status | `completed` | `completed` | `unverified` |
+| Verification | PASS | PASS | Skipped |
+
+### Istanbul Demonstration
+
+The agent searched for tourist places, calculated budget allocations, and created a three-day itinerary.
+
+One proposed search was blocked because its interests did not match the validated travel request.
+
+The agent continued with a valid search.
+
+The final itinerary contained nine stops and an allocated budget of 499.99 USD.
+
+The itinerary passed final verification.
+
+However, the itinerary did not include a food stop even though the user requested local food.
+
+### Paris Demonstration
+
+The agent created a five-day travel plan for Paris from 21 to 25 December 2026.
+
+The model selected all four tools:
+
+1. `search_places()`
+2. `get_weather()`
+3. `estimate_cost()`
+4. `optimize_itinerary()`
+
+The agent received weather forecasts for all five dates.
+
+The final itinerary contained ten stops and an allocated budget of 1,000 USD.
+
+The itinerary passed final verification.
+
+### Missing Information Demonstration
+
+The user entered: "I want to travel."
+
+The agent asked for more travel information without executing travel tools.
+
+The model classified the request as a general question, so the CLI did not enter its formal clarification state.
+
+A separate controlled test confirmed that the structured clarification workflow can save the first message and use the next reply to complete a verified travel plan.
+
+This example shows a limitation of model-based request classification.
+
+Demonstration evidence:
+
+- [Week 17 demonstration report](reports/evidence/week-17-demonstration.md)
+- [Week 17 live execution traces](reports/evidence/week-17-live-executions.jsonl)
+
+## Known Limitations
+
+- The agent plans one city per travel request.
+- Unclear city names may lead to incorrect search areas.
+- Weather forecasts are available for a limited 16-day period.
+- Travel dates outside the forecast window may produce a partial result.
+- Budget allocations are estimates, not confirmed travel prices.
+- Distances are straight-line estimates, not actual road distances.
+- The agent does not check opening hours or actual travel times.
+- The model may misunderstand some free-form requests.
+- The itinerary verifier does not require a stop for every user interest.
+- Live requests depend on network access and available API providers.
+- Blocking network calls may delay cancellation or deadline handling.
+
+The project is a travel planning assistant. It does not make real reservations, purchases, or payments.
+
+## Research Paper
+
+**Title:** Capability-Grounded Agentic Planning (CGAP)
+
+**Authors:** Shikha Shrestha, William Yeoh, Ning Zhang, and Yevgeniy Vorobeychik.
+
+**Publication date:** 29 October 2026.
+
+The paper studies how AI agents can improve planning and tool execution.
+
+CGAP uses an LLM, a classical planner, and result verification.
+
+Both CGAP and the AI Travel Planner Agent use language models, tools, multi-step execution, and result verification.
+
+However, CGAP uses a classical planner with Planning Domain Definition Language (PDDL).
+
+This project uses a Python agent loop, state management, tool validation, and an independent itinerary verifier.
+
+The project does not implement the full CGAP method.
+
+An eight-slide research paper presentation was prepared during Week 16 and reviewed during Week 17.
+
+Research materials:
+
+- [Research paper selection](reports/paper-selection.md)
+- [Original research paper](https://arxiv.org/abs/2610.41040)
+- [Research paper presentation](reports/CGAP_Presentation.pptx)
+
+## Development Progress
+
+| Week | Main work |
+|---|---|
+| [Week 10](reports/week-10.md) | Project proposal and planning |
+| [Week 11](reports/week-11.md) | LLM integration |
+| [Week 12](reports/week-12.md) | Core implementation and validation |
+| [Week 13](reports/week-13.md) | Tool integration and agent state |
+| [Week 14](reports/week-14.md) | Autonomous workflow |
+| [Week 15](reports/week-15.md) | Reliability and guardrails |
+| [Week 16](reports/week-16.md) | Evaluation, improvements, and research paper presentation |
+| [Week 17](reports/week-17.md) | Final security improvements, evaluation, documentation, and demonstration |
+
+## Final Demonstration
+
+The following steps can be used during the technical defense.
+
+1. Check that the language model API and Geoapify are available.
+2. Start the CLI from the project root.
+3. Ask for a one-day trip to Istanbul for 250 USD with an interest in museums.
+4. Give tomorrow's date in `YYYY-MM-DD` format to include a weather forecast.
+5. Explain how the language model selects tools.
+6. Explain how Python checks tool names and arguments.
+7. Show the final itinerary, execution status, and execution trace.
+8. Demonstrate a guardrail or explain a controlled guardrail test.
+9. Present the CGAP research paper in the separate 5–7 minute presentation.
+
+The Week 17 live demonstrations are complete.
+
+Two live travel plans passed final verification.
+
+All 22 controlled guardrail challenge cases passed.
+
+The technical defense, research paper presentation to the instructor, and unseen guardrail challenge are pending.
+
+See the [course demonstration guide](COURSE_REQUIREMENTS.md#final-demonstration) for the suggested timing.
+
+## Final Project Results
+
+| Item | Result |
+|---|---|
+| Project name | AI Travel Planner Agent |
+| Selected difficulty | A — Advanced |
+| Final interface | Python CLI |
+| Registered tools | 4 |
+| Python automated tests | 298/298 passed |
+| Node.js course tests | 10/10 passed |
+| Total automated tests | 308/308 passed |
+| Failed automated tests | 0 |
+| Skipped automated tests | 0 |
+| Controlled guardrail challenge | 22/22 passed |
+| Week 17 live requests | 3 |
+| Verified live travel plans | 2 |
+| Week 17 execution records | 26 |
+| Research paper presentation | 8 slides prepared |
+| Final documentation | Completed |
+
+### Final Deliverables
+
+- [Final project report](reports/final-report.md)
+- [Week 17 progress report](reports/week-17.md)
+- [Final test results](reports/evidence/week-17-test-results.md)
+- [Autonomous workflow demonstration](reports/evidence/week-17-demonstration.md)
+- [Guardrail challenge results](reports/evidence/week-17-guardrail-challenge.md)
+- [Research paper presentation](reports/CGAP_Presentation.pptx)
+
+**GitHub repository:** https://github.com/darius587/AI-Travel-Planner-Agent
+
+**Final submission branch:** `main`
+
+## Course Requirements and Grading
+
+The original instructor specification is available in [COURSE_REQUIREMENTS.md](COURSE_REQUIREMENTS.md).
+
+It includes the course calendar, grading formula, rubrics, project requirements, and final submission checklist.
+
+Difficulty requirements:
+
+- [A-level requirements](A.md)
+- [C-level requirements](C.md)
+- [D-level requirements](D.md)
+
+Additional course information:
+
+- [Course grade preview](COURSE_REQUIREMENTS.md#grade-preview)
+- [Week 16 course rules](COURSE_REQUIREMENTS.md#week-16--evaluation-and-improvement)
+- [Week 17 course rules](COURSE_REQUIREMENTS.md#week-17--final-submission-and-defense)
+
+The project was developed for Level A (Advanced). The final grade depends on the instructor's evaluation and technical defense.
+
+## Author
+
+**Zhuzbai Damir**
+
+CSS 4007 — Artificial Intelligence
+
+Narxoz University
