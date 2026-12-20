@@ -1,8 +1,7 @@
 import math
 from datetime import date, timedelta
 
-import httpx
-
+from models import MAX_TRIP_DAYS, travel_today
 from tools.places import geocode_city
 from tools.provider import ProviderError, get_json
 
@@ -75,12 +74,12 @@ def get_weather(
             "End date cannot be before start date."
         )
 
-    if (end - start).days + 1 > 14:
+    if (end - start).days + 1 > MAX_TRIP_DAYS:
         raise ValueError(
             "Trip duration cannot exceed 14 days."
         )
 
-    today = date.today()
+    today = travel_today()
 
     if start < today:
         raise ValueError(
@@ -110,7 +109,6 @@ def get_weather(
     print("[Weather] Getting forecast.")
 
     data = get_json(
-        httpx.get,
         WEATHER_URL,
         params={
             "latitude": location["latitude"],

@@ -1,3 +1,6 @@
+from json import JSONDecodeError
+
+import httpx2
 from openai import (
     APIConnectionError,
     APIStatusError,
@@ -10,7 +13,16 @@ from openai import (
 
 from config import Settings
 from execution_logger import trace_event
-from reliability import retry_request, retryable_status
+from reliability import (
+    ResponseBoundsError, bounded_chunks, cap_http_timeout, check_response_headers, retry_request, retryable_status,
+)
+from tools.registry import MAX_ARGUMENT_LENGTH
+
+
+MAX_MODEL_RESPONSE_BYTES = 524_288
+MAX_MODEL_OUTPUT_TOKENS = 2_048
+MAX_MODEL_TEXT_LENGTH = 32_000
+MAX_MODEL_TOOL_CALLS = 32
 
 
 class InvalidCompletion(Exception):
@@ -18,6 +30,40 @@ class InvalidCompletion(Exception):
         super().__init__(message)
         self.stop_reason = stop_reason
         trace_event("llm_response", outcome="rejected", error_type=stop_reason)
+
+
+class _BoundedModelStream(httpx2.SyncByteStream):
+    def __init__(self, stream: httpx2.SyncByteStream):
+        self.stream = stream
+
+    def __iter__(self):
+        yield from bounded_chunks(iter(self.stream), MAX_MODEL_RESPONSE_BYTES)
+
+    def close(self) -> None:
+        self.stream.close()
+
+
+def _limit_model_response(response: httpx2.Response) -> None:
+    try:
+        check_response_headers(response.headers, MAX_MODEL_RESPONSE_BYTES)
+        if response.is_stream_consumed:
+            for _ in bounded_chunks(iter((response.content,)), MAX_MODEL_RESPONSE_BYTES):
+                pass
+        else:
+            response.stream = _BoundedModelStream(response.stream)
+            response.read()
+    except ResponseBoundsError:
+        raise InvalidCompletion("llm_response_limit", "The model returned an unsupported or oversized response.") from None
+    finally:
+        response.close()
+
+
+def bounded_model_http_client() -> httpx2.Client:
+    return httpx2.Client(
+        headers={"Accept-Encoding": "identity"},
+        event_hooks={"request": [cap_http_timeout], "response": [_limit_model_response]},
+        follow_redirects=False,
+    )
 
 
 def _retryable_llm_error(error: Exception) -> bool:
@@ -31,7 +77,9 @@ def request_completion(client: OpenAI, settings: Settings, **options):
         client = client.with_options(max_retries=0)
     try:
         return retry_request(
-            lambda timeout: client.chat.completions.create(model=settings.model, timeout=timeout, **options),
+            lambda timeout: client.chat.completions.create(
+                model=settings.model, timeout=timeout, max_tokens=MAX_MODEL_OUTPUT_TOKENS, **options,
+            ),
             timeout=settings.timeout,
             max_retries=settings.max_retries,
             retryable=_retryable_llm_error,
@@ -40,6 +88,8 @@ def request_completion(client: OpenAI, settings: Settings, **options):
     except OpenAIError as error:
         trace_event("llm_response", outcome="error", error_type=type(error).__name__)
         raise
+    except (JSONDecodeError, RecursionError):
+        raise InvalidCompletion("invalid_llm_response", "The model returned a malformed response.") from None
 
 
 def read_completion(response) -> tuple[str | None, list]:
@@ -59,6 +109,17 @@ def read_completion(response) -> tuple[str | None, list]:
         or (tool_calls is not None and not isinstance(tool_calls, list))
     ):
         raise InvalidCompletion("invalid_llm_response", "The model returned an invalid response.")
+
+    if (
+        len(content or "") > MAX_MODEL_TEXT_LENGTH
+        or len(tool_calls or []) > MAX_MODEL_TOOL_CALLS
+        or sum(
+            len(arguments)
+            for call in (tool_calls or [])
+            if isinstance(arguments := getattr(getattr(call, "function", None), "arguments", None), str)
+        ) > 4 * MAX_ARGUMENT_LENGTH
+    ):
+        raise InvalidCompletion("llm_response_limit", "The model response exceeded the allowed size.")
 
     finish_reason = getattr(choice, "finish_reason", None)
     if finish_reason in ("length", "content_filter", "function_call") or (

@@ -1,9 +1,13 @@
 import httpx
 
-from reliability import retry_request, retryable_status
+from reliability import (
+    ResponseBoundsError, bounded_chunks, cap_http_timeout, check_response_headers, remaining_time,
+    retry_request, retryable_status,
+)
 
 
 MAX_PROVIDER_RETRIES = 1
+MAX_PROVIDER_RESPONSE_BYTES = 1_048_576
 
 
 class ProviderError(RuntimeError):
@@ -18,10 +22,23 @@ def _retryable_provider_error(error: Exception) -> bool:
     return isinstance(error, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError))
 
 
-def get_json(get, url: str, *, params: dict, timeout: float, provider: str, component: str) -> dict:
-    """Fetch a JSON object with bounded retries for read-only lookups."""
+def get_response(url: str, *, params: dict, timeout: float) -> httpx.Response:
+    with httpx.Client(
+        headers={"Accept-Encoding": "identity"},
+        event_hooks={"request": [cap_http_timeout]},
+    ) as client:
+        with client.stream("GET", url, params=params, timeout=timeout) as response:
+            if not response.is_success:
+                return response
+            check_response_headers(response.headers, MAX_PROVIDER_RESPONSE_BYTES)
+            body = b"".join(bounded_chunks(response.iter_raw(), MAX_PROVIDER_RESPONSE_BYTES))
+            return httpx.Response(response.status_code, content=body, request=response.request)
+
+
+def get_json(url: str, *, params: dict, timeout: float, provider: str, component: str) -> dict:
+    """Fetch a bounded JSON object with bounded retries for read-only lookups."""
     def send(attempt_timeout: float):
-        response = get(url, params=params, timeout=attempt_timeout)
+        response = get_response(url, params=params, timeout=attempt_timeout)
         response.raise_for_status()
         return response
 
@@ -41,6 +58,8 @@ def get_json(get, url: str, *, params: dict, timeout: float, provider: str, comp
         raise ProviderError("provider_http_error", f"{provider} returned HTTP {status}.") from None
     except httpx.RequestError:
         raise ProviderError("provider_connection", f"Unable to reach {provider}.") from None
+    except ResponseBoundsError:
+        raise ProviderError("provider_response_limit", f"{provider} returned an unsupported or oversized response.") from None
 
     try:
         data = response.json()
@@ -48,4 +67,5 @@ def get_json(get, url: str, *, params: dict, timeout: float, provider: str, comp
         raise ProviderError("invalid_provider_response", f"{provider} returned invalid JSON.") from None
     if not isinstance(data, dict):
         raise ProviderError("invalid_provider_response", f"{provider} did not return a JSON object.")
+    remaining_time()
     return data

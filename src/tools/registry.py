@@ -7,11 +7,11 @@ from pydantic import (
     BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator,
 )
 
-from models import CurrencyCode, Destination, Interests, MAX_TRIP_DAYS, TripDays
+from models import CurrencyCode, Destination, Interests, MAX_TRIP_DAYS, TripDays, travel_today
 from reliability import ExecutionDeadline
 from tools.places import search_places
 from tools.weather import get_weather
-from tools.cost import MAX_AMOUNT, currency_precision, estimate_cost
+from tools.cost import MAX_AMOUNT, estimate_cost, round_money
 from tools.itinerary import optimize_itinerary
 from tools.provider import ProviderError
 
@@ -52,7 +52,7 @@ class GetWeatherArgs(ToolArguments):
     def check_dates(self):
         start = date.fromisoformat(self.start_date)
         end = date.fromisoformat(self.end_date)
-        if start < date.today() or not 1 <= (end - start).days + 1 <= MAX_TRIP_DAYS:
+        if start < travel_today() or not 1 <= (end - start).days + 1 <= MAX_TRIP_DAYS:
             raise ValueError("Use current or future dates for a trip of 1-14 days.")
         return self
 
@@ -74,7 +74,7 @@ class EstimateCostArgs(ToolArguments):
 
     @model_validator(mode="after")
     def check_daily_budget(self):
-        if Decimal(str(self.daily_budget)) * 2 < currency_precision(self.currency):
+        if round_money(Decimal(str(self.daily_budget)), self.currency) <= 0:
             raise ValueError("Daily budget is too small for the currency.")
         return self
 

@@ -6,12 +6,12 @@ from openai import OpenAI, OpenAIError
 from pydantic import BaseModel
 
 from config import Settings, get_settings
-from llm_client import InvalidCompletion, explain_error, read_completion, request_completion
+from llm_client import InvalidCompletion, bounded_model_http_client, explain_error, read_completion, request_completion
 from llm_json import StructuredOutputError, ask_structured
 from parser import parse_travel_request, check_request
 from agent import run_agent, AgentState
 from execution_logger import execution_trace, safe_error_type, safe_tool_name, save_execution, trace_event
-from reliability import ExecutionDeadline, execution_deadline
+from reliability import ExecutionDeadline, execution_deadline, remaining_time
 
 
 EXIT_COMMANDS = {
@@ -33,6 +33,7 @@ def build_client(settings: Settings) -> OpenAI:
         base_url=settings.base_url,
         timeout=settings.timeout,
         max_retries=0,
+        http_client=bounded_model_http_client(),
     )
 
 
@@ -200,6 +201,7 @@ def _run_turn(user_input: str, pending: str, client: OpenAI, settings: Settings)
                     partial = parse_travel_request(complete, text)
                     phase = "request"
                     request, question = check_request(partial)
+                    remaining_time()
                     if question:
                         state.status = "clarification"
                         state.stop_reason = "clarification_required"
@@ -220,6 +222,11 @@ def _run_turn(user_input: str, pending: str, client: OpenAI, settings: Settings)
             print_execution_summary(state)
             return ""
 
+        except InvalidCompletion as error:
+            state.stop_reason = error.stop_reason
+            trace_event("input_validation", phase=phase, outcome="rejected", error_type=state.stop_reason)
+            print(f"\nAgent: {error}")
+            return ""
         except StructuredOutputError:
             state.stop_reason = "invalid_structured_response"
             trace_event("input_validation", phase=phase, outcome="rejected", error_type=state.stop_reason)

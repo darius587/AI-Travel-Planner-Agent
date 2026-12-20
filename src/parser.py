@@ -1,10 +1,8 @@
-from datetime import date
-
 from pydantic import ValidationError
 
 from execution_logger import trace_event
 from llm_json import Complete, ask_structured
-from models import PartialRequest, TravelRequest
+from models import PartialRequest, TravelRequest, travel_today
 
 
 def _prompt() -> str:
@@ -17,7 +15,7 @@ def _prompt() -> str:
         "Preserve any explicitly stated duration and both dates. "
         "Use USD if no currency was specified and an empty list if there are no interests. "
         "Use null for other missing fields. Never guess. "
-        f"Today is {date.today().isoformat()}."
+        f"Today is {travel_today().isoformat()}."
     )
 
 
@@ -58,7 +56,10 @@ def check_request(partial: PartialRequest) -> tuple[TravelRequest | None, str | 
             end_date=partial.end_date,
             interests=partial.interests,
         )
-    except ValidationError:
+    except ValidationError as error:
+        if any(item["type"] == "past_trip_date" for item in error.errors(include_input=False)):
+            trace_event("input_validation", phase="request", outcome="rejected", error_type="past_trip_date")
+            return None, "The trip start date is in the past. Please give a start date of today or later."
         trace_event("input_validation", phase="request", outcome="rejected", error_type="invalid_trip_request")
         return None, (
             "Please check the destination, interests, dates, and budget. "

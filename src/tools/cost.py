@@ -38,6 +38,19 @@ def currency_precision(currency: str) -> Decimal:
     return Decimal("1") if currency == "JPY" else Decimal("0.01")
 
 
+def round_money(value: Decimal, currency: str) -> Decimal:
+    return value.quantize(currency_precision(currency), rounding=ROUND_HALF_UP)
+
+
+def rounded_cost_inputs(
+    daily_budget: float, transport_cost: float, currency: str,
+) -> tuple[Decimal, Decimal]:
+    return (
+        round_money(Decimal(str(daily_budget)), currency),
+        round_money(Decimal(str(transport_cost)), currency),
+    )
+
+
 def validate_amount(value: float, name: str) -> None:
     """Validate a monetary value."""
 
@@ -78,32 +91,23 @@ def estimate_cost(
         )
 
     currency = normalize_currency(currency)
-    precision = currency_precision(currency)
-
-    def money(value: Decimal) -> Decimal:
-        return value.quantize(
-            precision,
-            rounding=ROUND_HALF_UP,
-        )
-
-    daily = money(Decimal(str(daily_budget)))
-    transport = money(Decimal(str(transport_cost)))
+    daily, transport = rounded_cost_inputs(daily_budget, transport_cost, currency)
 
     if daily <= 0:
         raise ValueError("Daily budget is too small.")
 
-    daily_total = money(daily * days)
+    daily_total = daily * days
 
-    accommodation = money(
-        daily_total * BUDGET_DISTRIBUTION["accommodation"]
+    accommodation = round_money(
+        daily_total * BUDGET_DISTRIBUTION["accommodation"], currency,
     )
 
-    food = money(
-        daily_total * BUDGET_DISTRIBUTION["food"]
+    food = round_money(
+        daily_total * BUDGET_DISTRIBUTION["food"], currency,
     )
 
-    activities = money(
-        daily_total * BUDGET_DISTRIBUTION["activities"]
+    activities = round_money(
+        daily_total * BUDGET_DISTRIBUTION["activities"], currency,
     )
 
     reserve = (

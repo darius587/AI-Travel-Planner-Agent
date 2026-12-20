@@ -5,6 +5,7 @@ from pydantic import BaseModel
 
 from execution_logger import trace_event
 from llm_client import InvalidCompletion
+from reliability import remaining_time
 
 Complete = Callable[[list[dict]], str]
 T = TypeVar("T", bound=BaseModel)
@@ -36,6 +37,8 @@ def ask_structured(
         try:
             raw = complete(messages)
         except InvalidCompletion as error:
+            if error.stop_reason == "llm_response_limit":
+                raise
             last_error = str(error)
         else:
             try:
@@ -44,6 +47,7 @@ def ask_structured(
                 obj = model_cls.model_validate(json.loads(extract_json(raw)))
                 if check:
                     check(obj)
+                remaining_time()
                 if attempt:
                     trace_event("recovery_succeeded", component="structured_output", attempts=attempt + 1)
                 return obj

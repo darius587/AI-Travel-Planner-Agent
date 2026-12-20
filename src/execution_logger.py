@@ -10,6 +10,8 @@ from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from tools.cost import SUPPORTED_CURRENCIES
+
 if TYPE_CHECKING:
     from agent import AgentState
 
@@ -28,7 +30,7 @@ _OUTCOMES = frozenset({
 _STOP_REASONS = frozenset({
     "final_answer", "clarification_required", "input_too_long", "invalid_trip_context", "invalid_trip_request",
     "invalid_structured_response", "empty_llm_response", "invalid_llm_response", "incomplete_llm_response",
-    "empty_final_answer", "llm_error", "tool_call_limit", "iteration_limit", "tool_failure_limit",
+    "empty_final_answer", "llm_error", "llm_response_limit", "tool_call_limit", "iteration_limit", "tool_failure_limit",
     "request_deadline", "cancelled", "unexpected_error",
 })
 _ERRORS = _STOP_REASONS | {
@@ -38,7 +40,8 @@ _ERRORS = _STOP_REASONS | {
     "currency_mismatch", "invalid_budget", "budget_exceeded", "budget_violation", "interests_mismatch",
     "invalid_tool_result", "invalid_cost", "invalid_forecast", "invalid_itinerary", "other_error",
     "provider_timeout", "provider_authentication", "provider_rate_limit", "provider_http_error",
-    "provider_connection", "invalid_provider_response", "city_not_found", "provider_configuration",
+    "provider_connection", "invalid_provider_response", "provider_response_limit", "city_not_found",
+    "provider_configuration", "past_trip_date",
     "OpenAIError", "APIError", "APIConnectionError", "APIStatusError", "APITimeoutError",
     "AuthenticationError", "PermissionDeniedError", "BadRequestError", "RateLimitError",
     "InternalServerError", "APIResponseValidationError", "NotFoundError", "UnprocessableEntityError",
@@ -59,6 +62,7 @@ _ENUM_FIELDS = {
     "stop_reason": _STOP_REASONS,
     "error_type": _ERRORS,
     "intent": {"travel_plan", "general"},
+    "currency": SUPPORTED_CURRENCIES,
     "phase": {"input", "request", "classification", "parsing", "agent"},
     "component": {"llm", "geocoding", "places", "forecast", "structured_output"},
     "limit": {"iterations", "tool_calls", "itinerary_revisions", "consecutive_tool_failures"},
@@ -70,7 +74,7 @@ _NUMBER_FIELDS = frozenset({
 })
 _BOOL_FIELDS = frozenset({
     "has_dates", "has_destination", "has_budget", "cost_calculated", "itinerary_generated", "within_budget",
-    "retryable",
+    "retryable", "has_transport",
 })
 
 
@@ -104,6 +108,8 @@ class ExecutionTrace:
         self.started = monotonic()
         self.events: list[dict] = []
         self.dropped_events = 0
+        self.goal = "unknown"
+        self.verification = "not_run"
         self.record("execution_started")
 
     def record(self, event: str, **fields) -> None:
@@ -111,6 +117,11 @@ class ExecutionTrace:
             return
         if self.events and self.events[-1]["event"] == "execution_finished":
             return
+        safe = _safe_fields(fields)
+        if event == "intent_classification" and "intent" in safe:
+            self.goal = safe["intent"]
+        if event == "final_itinerary_verification" and "outcome" in safe:
+            self.verification = safe["outcome"]
         if event != "execution_finished" and len(self.events) >= MAX_TRACE_EVENTS - 1:
             self.dropped_events = min(self.dropped_events + 1, 86_400_000)
             return
@@ -120,7 +131,7 @@ class ExecutionTrace:
             "event": event,
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "elapsed_ms": min(max(round((monotonic() - self.started) * 1000), 0), 86_400_000),
-            **_safe_fields(fields),
+            **safe,
         })
 
 
@@ -177,6 +188,9 @@ def save_execution(state: AgentState, model: str) -> str:
         "execution_id": trace.execution_id,
         "timestamp": trace.events[0]["timestamp"],
         "model": "configured_llm",
+        "goal": trace.goal,
+        "verification": trace.verification,
+        "duration_ms": trace.events[-1]["elapsed_ms"],
         "request": _safe_fields({
             "days": state.request.days,
             "has_dates": state.request.start_date is not None,

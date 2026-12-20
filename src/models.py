@@ -6,6 +6,7 @@ from pydantic import (
     BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints,
     field_validator, model_validator,
 )
+from pydantic_core import PydanticCustomError
 
 from tools.cost import Currency, MAX_AMOUNT, currency_precision, normalize_currency
 
@@ -16,6 +17,10 @@ Destination = Annotated[str, StringConstraints(strip_whitespace=True, min_length
 Interest = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 Interests = Annotated[list[Interest], Field(max_length=10)]
 CurrencyCode = Annotated[Currency, BeforeValidator(normalize_currency)]
+
+
+def travel_today() -> date:
+    return date.today()
 
 
 def parse_trip_date(value: object) -> date:
@@ -80,6 +85,9 @@ class TravelRequest(BaseModel):
                     self.start_date = self.end_date - offset
             except OverflowError:
                 raise ValueError("Travel dates are outside the supported calendar.") from None
+
+        if self.start_date is not None and self.start_date < travel_today():
+            raise PydanticCustomError("past_trip_date", "The trip start date cannot be in the past.")
 
         if Decimal(str(self.budget)) < self.days * currency_precision(self.currency):
             raise ValueError("The budget is too small for the duration and currency.")

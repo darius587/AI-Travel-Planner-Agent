@@ -18,6 +18,40 @@ class ExecutionDeadline(Exception):
     """The current request has exhausted its time budget."""
 
 
+class ResponseBoundsError(Exception):
+    """A response cannot be read within the supported body limits."""
+
+
+def check_response_headers(headers, max_bytes: int) -> None:
+    remaining_time()
+    if headers.get("Content-Encoding", "identity").strip().lower() != "identity":
+        raise ResponseBoundsError("Unsupported response encoding.")
+    content_length = headers.get("Content-Length", "")
+    if content_length.isdecimal() and (
+        len(content_length) > 10 or int(content_length) > max_bytes
+    ):
+        raise ResponseBoundsError("Response is too large.")
+
+
+def bounded_chunks(chunks: Iterator[bytes], max_bytes: int) -> Iterator[bytes]:
+    size = 0
+    for chunk in chunks:
+        remaining_time()
+        size += len(chunk)
+        if size > max_bytes:
+            raise ResponseBoundsError("Response is too large.")
+        yield chunk
+    remaining_time()
+
+
+def cap_http_timeout(request) -> None:
+    """Check the deadline just before dispatch and cap each HTTP timeout phase."""
+    remaining = remaining_time()
+    timeouts = request.extensions.get("timeout", {})
+    for phase, seconds in timeouts.items():
+        timeouts[phase] = remaining if seconds is None else min(seconds, remaining)
+
+
 @contextmanager
 def execution_deadline(seconds: float) -> Iterator[None]:
     """Share one deadline across preprocessing, the agent loop, and provider calls."""

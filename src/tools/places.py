@@ -1,6 +1,5 @@
 import os
 
-import httpx
 from dotenv import load_dotenv
 
 from tools.provider import ProviderError, get_json
@@ -35,7 +34,6 @@ def geocode_city(city: str) -> dict:
         raise ValueError("City name is too long.")
 
     data = get_json(
-        httpx.get,
         GEOCODING_URL,
         params={
             "name": city.strip(),
@@ -142,7 +140,6 @@ def search_places(
     print(f"[Places] Categories: {', '.join(categories)}")
 
     data = get_json(
-        httpx.get,
         PLACES_URL,
         params={
             "categories": ",".join(categories),

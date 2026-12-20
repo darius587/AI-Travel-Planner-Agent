@@ -18,6 +18,7 @@ from itinerary_validation import (
 from llm_client import InvalidCompletion, explain_error, read_completion, request_completion
 from models import TravelRequest
 from reliability import ExecutionDeadline, execution_deadline, remaining_time
+from tools.cost import round_money, rounded_cost_inputs
 from tools.registry import (
     MAX_ARGUMENT_LENGTH,
     get_tool_definitions,
@@ -269,6 +270,10 @@ def validate_context(
                 "Use the allocated activities budget.",
             )
 
+        amount = Decimal(str(budget))
+        if amount != round_money(amount, request.currency):
+            return error_result("invalid_budget", "Use the supported activity budget precision.")
+
         args["currency"] = request.currency
 
     if name in ("search_places", "get_weather"):
@@ -336,10 +341,8 @@ def validate_context(
                 "Budget arguments must be valid numbers.",
             )
 
-        total = (
-            Decimal(str(daily)) * request.days
-            + Decimal(str(transport))
-        )
+        rounded_daily, rounded_transport = rounded_cost_inputs(daily, transport, currency)
+        total = rounded_daily * request.days + rounded_transport
 
         if total > Decimal(str(request.budget)):
             return error_result(
@@ -621,6 +624,7 @@ def _run_agent(
                 tool_choice="auto", temperature=0.2,
             )
             content, tool_calls = read_completion(response)
+            remaining_time()
         except InvalidCompletion as error:
             state.errors.append({"tool": "llm", "error_type": error.stop_reason})
             return _stop_after_failure(state, error.stop_reason, str(error))
@@ -646,9 +650,11 @@ def _run_agent(
 
             review = review_trip(request, state.places, state.cost, state.itinerary, state.weather)
             if not review.issues:
+                verified_answer = "\n".join(render_trip_details(request, review, complete=True))
+                remaining_time()
                 state.status = "completed"
                 trace_event("final_itinerary_verification", outcome="passed", issue_count=0)
-                return "\n".join(render_trip_details(request, review, complete=True)), state
+                return verified_answer, state
 
             if state.places or review.cost or review.itinerary or review.forecast:
                 state.status = "partial"
@@ -656,8 +662,10 @@ def _run_agent(
             else:
                 state.status = "failed"
                 reason = "I could not produce a verified itinerary for this request."
+            partial_answer = build_partial_answer(state, reason, review=review)
+            remaining_time()
             trace_event("final_itinerary_verification", outcome=state.status, issue_count=len(review.issues))
-            return build_partial_answer(state, reason, review=review), state
+            return partial_answer, state
 
         tool_calls = tool_calls[:tool_call_limit - state.tool_calls + 1]
         assistant_message = {
@@ -675,17 +683,8 @@ def _run_agent(
             remaining_time()
             if state.tool_calls >= tool_call_limit:
 
-                state.status = "partial"
-                state.stop_reason = "tool_call_limit"
                 trace_event("execution_limit_reached", limit="tool_calls", limit_value=tool_call_limit)
-
-                return (
-                    build_partial_answer(
-                    state,
-                    "The tool call limit was reached.",
-                    ),
-                    state,
-                )
+                return _stop_after_failure(state, "tool_call_limit", "The tool call limit was reached.")
 
             state.tool_calls += 1
 
@@ -762,9 +761,23 @@ def _run_agent(
                     state.itinerary_revisions += 1
 
             dispatched = result is None
+            authorized_arguments = {}
+            if dispatched:
+                authorized_arguments = {
+                    "days": state.request.days,
+                    "currency": args.get("currency"),
+                    "has_destination": "city" in args,
+                    "has_dates": "start_date" in args,
+                    "has_budget": "daily_budget" in args or "budget" in args,
+                    "has_transport": "transport_cost" in args,
+                    "place_count": len(args.get("places", [])),
+                    "interest_count": len(args.get("interests", [])),
+                    "result_limit": args.get("limit"),
+                }
             trace_event(
                 "guardrail_decision", **tool_fields, outcome="accepted" if dispatched else "blocked",
                 error_type=None if dispatched else result.get("error_type"),
+                **authorized_arguments,
             )
             before = (len(state.places), state.weather, state.cost, state.itinerary)
             if dispatched:
@@ -824,13 +837,11 @@ def _run_agent(
                 ):
                     consecutive_failures += 1
                 if consecutive_failures >= settings.max_consecutive_tool_failures:
-                    state.status = "partial"
-                    state.stop_reason = "tool_failure_limit"
                     trace_event(
                         "execution_limit_reached", limit="consecutive_tool_failures",
                         limit_value=settings.max_consecutive_tool_failures,
                     )
-                    return build_partial_answer(state, "Tools failed repeatedly. Please try again."), state
+                    return _stop_after_failure(state, "tool_failure_limit", "Tools failed repeatedly. Please try again.")
 
             print(f"[Agent] Outcome: {outcome}")
 
@@ -850,14 +861,5 @@ def _run_agent(
                 ),
             })
 
-    state.status = "partial"
-    state.stop_reason = "iteration_limit"
     trace_event("execution_limit_reached", limit="iterations", limit_value=iteration_limit)
-
-    return (
-        build_partial_answer(
-            state,
-            "The agent reached its iteration limit.",
-        ),
-        state,
-    )
+    return _stop_after_failure(state, "iteration_limit", "The agent reached its iteration limit.")
